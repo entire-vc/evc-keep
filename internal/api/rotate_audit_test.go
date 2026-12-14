@@ -371,6 +371,12 @@ func TestRotateApproval_ConsoleServiceRoutesRotationApprovals(t *testing.T) {
 	if _, err := m.GetApproval(p.ctx, p.org.ID, uuid.New()); !errors.Is(err, deployment.ErrNotFound) {
 		t.Fatalf("unknown: %v", err)
 	}
+	// The pre-session lookup of an approval link resolves a rotation approval
+	// too, through the deployment repository the production console wraps.
+	withRepo := withRotationApprovals(deployment.NewRepo(p.pool, audit.NewJournal(p.pool)), p.svc).(mergedApprovals)
+	if org, err := withRepo.ApprovalOrg(p.ctx, aid); err != nil || org != p.org.ID {
+		t.Fatalf("rotation approval's organization: %v %v", org, err)
+	}
 	if _, err := m.Decide(p.ctx, deployment.DecideInput{OrgID: p.org.ID, ApprovalID: aid, ApproverID: p.approver.ID, ApproverIsUser: true, Approve: true, Reason: "ok", BindingHash: a.BindingHash}); err != nil {
 		t.Fatalf("decide through the console service: %v", err)
 	}

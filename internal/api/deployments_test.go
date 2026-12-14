@@ -3,6 +3,8 @@ package api
 import (
 	"bytes"
 	"context"
+	"crypto/ecdh"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"io"
@@ -14,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/entire-vc/evc-keep/internal/apperr"
 	"github.com/entire-vc/evc-keep/internal/audit"
 	"github.com/entire-vc/evc-keep/internal/catalog"
 	"github.com/entire-vc/evc-keep/internal/deployment"
@@ -265,10 +268,60 @@ func mustJSON(t *testing.T, v any) string {
 	return string(b)
 }
 
+func TestDeployments_ReadinessHintsUseAuthorizedAdmission(t *testing.T) {
+	f := newDeployFixture(t, nil)
+	runnerID := uuid.New()
+	f.body["runner_id"] = runnerID.String()
+	f.body["request_id"] = uuid.NewString()
+	post := func() *httptest.ResponseRecorder {
+		return f.do(http.MethodPost, "/v1/deployments", f.bearer, f.body)
+	}
+	check := func(rec *httptest.ResponseRecorder, status int, hint string) {
+		t.Helper()
+		if rec.Code != status || rec.Header().Get(apperr.DeployReadinessHeader) != hint {
+			t.Fatalf("want status %d and hint %q, got %d and %q", status, hint, rec.Code, rec.Header().Get(apperr.DeployReadinessHeader))
+		}
+	}
+	check(post(), http.StatusNotFound, apperr.DeployRunnerUnavailable)
+	key, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal("generate runner delivery key")
+	}
+	if _, err := f.pool.Exec(f.ctx, `INSERT INTO runners(id,org_id,host,cert_serial,cert_not_after,hpke_public_key)
+		VALUES($1,$2,'test-host','test-cert',now()+interval '1 hour',$3)`, runnerID, f.org.ID, key.PublicKey().Bytes()); err != nil {
+		t.Fatal("register runner fixture")
+	}
+	first := post()
+	check(first, http.StatusAccepted, apperr.DeployPolicyRuleMissing)
+	replay := post()
+	check(replay, http.StatusAccepted, "")
+	var approvals, jobs int
+	if err := f.pool.QueryRow(f.ctx, `SELECT (SELECT count(*) FROM approval_requests WHERE org_id=$1),
+		(SELECT count(*) FROM deployment_jobs WHERE org_id=$1)`, f.org.ID).Scan(&approvals, &jobs); err != nil {
+		t.Fatal("count approvals and jobs")
+	}
+	if replay.Body.String() != first.Body.String() {
+		t.Fatal("retry changed the pending approval response")
+	}
+	if approvals != 1 || jobs != 0 {
+		t.Fatalf("want one approval and zero jobs after retry, got %d approvals and %d jobs", approvals, jobs)
+	}
+	f.body["secret"] = "missing"
+	check(post(), http.StatusNotFound, "")
+}
+
 func TestDeployments_PolicyRefusalsAreClosedErrors(t *testing.T) {
 	for status, want := range map[deployment.Status]int{deployment.Denied: 403, deployment.RateLimited: 429, deployment.UnsupportedProvider: 400} {
 		f := newDeployFixture(t, &fakeDeployments{report: deployment.Report{Status: status}})
-		out, code := f.post(nil)
+		rec := f.do(http.MethodPost, "/v1/deployments", f.bearer, f.body)
+		out, code := rec.Body, rec.Code
+		wantHint := ""
+		if status == deployment.Denied {
+			wantHint = apperr.DeployPolicyDenied
+		}
+		if rec.Header().Get(apperr.DeployReadinessHeader) != wantHint {
+			t.Fatalf("%s: wrong deployment readiness hint", status)
+		}
 		var e struct {
 			ErrorClass string `json:"error_class"`
 			Message    string `json:"message"`

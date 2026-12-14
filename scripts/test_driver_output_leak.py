@@ -54,7 +54,8 @@ DRIVERS = {
     "targets": (("internal/targets",), ("decoy", "witness", "nopass"), 1, True),
     "mesh-rotation-e2e": (("cmd/keep-server/app", "internal/rotation", "plugins/mesh"),
                           ("red", "decoy", "witness"), 1, False),
-    "mesh-ui-browser": (("cmd/keep-server/app", "internal/api"), ("red", "decoy"), 1, False),
+    "mesh-ui-browser": (("cmd/keep-server/app", "internal/api"), ("red", "decoy", "compile"), 1, False),
+    "console-login-browser": (("internal/api",), ("red", "decoy", "compile"), 1, False),
     "runnerproto": (("pkg/runnerproto",), ("decoy",), 1, True),
     "rotate-audit": (("internal/api", "internal/rotation"), ("red",), 1000, False),
     "tenancy": (("internal/catalog", "internal/tenancy"), ("red", "decoy"), 1000, False),
@@ -71,8 +72,12 @@ SCRIPT_FILE = {"meshgate-concurrency": "check-meshgate-concurrency.sh"}
 # (the first intake-page mutant after trimming).
 WITNESS_EXTRA = {"intake-page": ["    page_test.go:1: expected UI state was not reached (secret-name)"]}
 # What a driver must print in a mode besides the decoy (positive controls).
-EXPECT = {("meshgate-concurrency", "infra"): [
-    f"  {MODULE}/internal/meshgate.(*PG).Settle(...)\n  \tinternal/meshgate/pgstore.go:122"]}
+EXPECT = {
+    ("meshgate-concurrency", "infra"): [
+        f"  {MODULE}/internal/meshgate.(*PG).Settle(...)\n  \tinternal/meshgate/pgstore.go:122"],
+    ("mesh-ui-browser", "compile"): ["build failed at cmd/keep-server/app/zz_harness_test.go:3"],
+    ("console-login-browser", "compile"): ["build failed at internal/api/zz_harness_test.go:3"],
+}
 CALLS = ("mutate", "mutate2", "mutateN", "assert_still_green")
 
 
@@ -160,6 +165,12 @@ if mode == "nopass":
     for s in summary:
         print("ok  \t" + s + "\t0.010s")
     sys.exit(0)
+if mode == "compile" and not baseline:
+    print("\n".join(l for l in conf["noise"] if "--- FAIL" not in l))
+    print(conf["build"])
+    for s in summary:
+        print("FAIL\t" + s + " [build failed]")
+    sys.exit(1)
 print("=== RUN   %s")
 print("\n".join(conf["noise"]))
 if mode in ("witness", "chatty", "infra") and not baseline:

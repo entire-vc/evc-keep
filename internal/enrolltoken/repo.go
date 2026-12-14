@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"io"
 	"log/slog"
 	"regexp"
@@ -118,7 +119,7 @@ func (r IssueResult) LogValue() slog.Value { return slog.StringValue(r.redacted(
 // IssueResponse is the ONLY shape anywhere in Keep that carries an
 // enrollment token's plaintext onto the wire: a distinct type from
 // [IssueResult] with its own closed json tags. It reaches the wire only
-// through [IssueResponse.WireJSON]; json.Marshal refuses it.
+// through its explicit issuance encoders; json.Marshal refuses it.
 type IssueResponse struct {
 	TokenID      uuid.UUID `json:"token_id"`
 	Token        Token     `json:"token"`
@@ -144,7 +145,19 @@ type issueWire struct {
 // WireJSON is the one place a token is written out: the body of the
 // issuance response, shown to the admin exactly once.
 func (r IssueResponse) WireJSON() ([]byte, error) {
-	return json.Marshal(issueWire{
+	return json.Marshal(r.wire())
+}
+
+// WireJSONWithCommand includes the Console's stdin-based enrollment command.
+func (r IssueResponse) WireJSONWithCommand(command string) ([]byte, error) {
+	return json.Marshal(struct {
+		issueWire
+		Command string `json:"command"`
+	}{issueWire: r.wire(), Command: command})
+}
+
+func (r IssueResponse) wire() issueWire {
+	return issueWire{
 		TokenID:      r.TokenID,
 		Token:        r.Token.Reveal(),
 		Last4:        r.Last4,
@@ -153,7 +166,14 @@ func (r IssueResponse) WireJSON() ([]byte, error) {
 		PolicySHA256: r.PolicySHA256,
 		ExpiresAt:    r.ExpiresAt,
 		CreatedAt:    r.CreatedAt,
-	})
+	}
+}
+
+// WriteTokenHTML writes only escaped token text into the one-time Console
+// response. The repository and templating data retain the redacting type.
+func (r IssueResponse) WriteTokenHTML(w io.Writer) error {
+	_, err := io.WriteString(w, html.EscapeString(r.Token.Reveal()))
+	return err
 }
 
 // MarshalJSON always fails, like [IssueResult.MarshalJSON]: use
@@ -178,6 +198,18 @@ func (r IssueResult) Response() IssueResponse { return IssueResponse(r) }
 // Issue mints a new enrollment token bound to (p.OrgID, p.Host,
 // p.PolicySHA256), stores its hash, and returns the plaintext exactly once.
 func (r *Repo) Issue(ctx context.Context, p IssueParams) (IssueResult, error) {
+	return issue(ctx, r.db, p)
+}
+
+// IssueTx writes the token into the caller's transaction so it can commit
+// with its audit record. Reveal the result only after a successful commit.
+func (r *Repo) IssueTx(ctx context.Context, tx pgx.Tx, p IssueParams) (IssueResult, error) {
+	return issue(ctx, tx, p)
+}
+
+func issue(ctx context.Context, db interface {
+	Exec(context.Context, string, ...any) (pgconn.CommandTag, error)
+}, p IssueParams) (IssueResult, error) {
 	if p.Host == "" {
 		return IssueResult{}, ErrInvalidHost
 	}
@@ -216,7 +248,7 @@ func (r *Repo) Issue(ctx context.Context, p IssueParams) (IssueResult, error) {
 	now := time.Now().UTC()
 	expiresAt := now.Add(ttl)
 
-	_, err = r.db.Exec(ctx, `
+	_, err = db.Exec(ctx, `
 		INSERT INTO enroll_tokens (id, org_id, token_hash, last4, host, policy_sha256, expires_at, created_at, created_by, host_attrs)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
 		id, p.OrgID, hash, last4, p.Host, p.PolicySHA256, expiresAt, now, p.CreatedBy, attrsJSON)

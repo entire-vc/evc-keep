@@ -186,7 +186,7 @@ func newDeployWorld(t *testing.T) *deployWorld {
 	server := exec.CommandContext(procCtx, serverBin) //nolint:gosec // G204: this test's own build output
 	server.Env = append(os.Environ(),
 		"KEEP_ROOT_KEY_FILE="+rootFile, "KEEP_DATABASE_URL="+roleDSN,
-		"KEEP_HTTP_ADDR="+w.httpAddr, "KEEP_RUNNER_ADDR="+runnerAddr,
+		"KEEP_HTTP_ADDR="+w.httpAddr, "KEEP_BEHIND_TLS_PROXY=1", "KEEP_RUNNER_ADDR="+runnerAddr,
 		// The CLI reaches this server over plain http on loopback, so the
 		// approval link must carry the same scheme and host (cmd/keep
 		// approvalScheme); an https link from an http server is refused.

@@ -29,6 +29,9 @@ var (
 	ErrBindingMismatch = errors.New("deployment: approval does not match the stored request")
 	// ErrRefused: the request can no longer be run (policy, provider, rate); nothing was created.
 	ErrRefused = errors.New("deployment: request can no longer be executed")
+	// ErrDecisionChannel and ErrDecisionAAL are closed refusals for console-only approvals.
+	ErrDecisionChannel = errors.New("deployment: decision channel refused")
+	ErrDecisionAAL     = errors.New("deployment: decision assurance refused")
 )
 
 // maxReasonRunes mirrors the journal's bound on intent.reason.
@@ -45,15 +48,18 @@ type Approval struct {
 	DecidedBy   uuid.UUID
 	Reason      string
 	BindingHash string // hex of the canonical request hash
+	TargetKey   string // only exposed for an exec version pair
 	Requester   audit.Actor
-	RequestID   string
-	SecretID    uuid.UUID
-	VersionID   uuid.UUID
-	SecretName  string
-	SecretClass string
-	Scope       tenancy.Scope
-	RunnerID    uuid.UUID
-	Target      runnerproto.Target
+	// RequesterSessionRef is client-asserted search metadata, never rendered or trusted.
+	RequesterSessionRef string
+	RequestID           string
+	SecretID            uuid.UUID
+	VersionID           uuid.UUID
+	SecretName          string
+	SecretClass         string
+	Scope               tenancy.Scope
+	RunnerID            uuid.UUID
+	Target              runnerproto.Target
 	// NetAllowlist holds the destinations of a network-intent exec template.
 	// Deployment targets never carry one (R-POL-3), so it is empty here.
 	NetAllowlist []string
@@ -65,20 +71,27 @@ type Approval struct {
 	// Adopt marks a read-only attestation of an existing carrier. It never
 	// authorizes a deployment, restart or rotation.
 	Adopt bool
+	// Retire marks the retirement of one carrier of a prod secret: no runner,
+	// no job. Target names the carrier's place, Host its host, CarrierID the
+	// registry row; RequestID is the request id the requester retries with.
+	Retire    bool
+	CarrierID uuid.UUID
+	Host      string
 }
 
 // ApprovalExec is what an approver sees of an exec request besides the
 // destinations: which template, in which network mode, with which parameter
 // names. Parameter values are bound by the hash but never rendered.
 type ApprovalExec struct {
-	TemplateID string
-	Digest     string
-	Mode       string
-	ParamNames []string
+	TemplateID           string
+	Digest               string
+	Mode                 string
+	ParamNames           []string
+	ReplacementVersionID string
 }
 
-const approvalColumns = `a.id,a.status,a.requested_at,a.expires_at,a.decided_at,a.decided_by,a.decision_reason,a.binding_hash,
-	a.requester_type,a.requester_id,a.requester_sponsor_id,a.requester_via,
+const approvalColumns = `a.id,a.status,a.requested_at,a.expires_at,a.decided_at,a.decided_by,a.decision_reason,a.binding_hash,a.target_key,
+	a.requester_type,a.requester_id,a.requester_sponsor_id,a.requester_via,a.requester_session_ref,
 	d.request_id,d.secret_id,d.version_id,s.name,s.class,d.secret_scope_level,d.secret_scope_id,d.runner_id,d.target,d.exec,d.adoption,
 	a.expires_at < clock_timestamp()`
 
@@ -90,11 +103,11 @@ func scanApproval(row pgx.Row) (Approval, error) {
 	var a Approval
 	var decidedAt *time.Time
 	var decidedBy *uuid.UUID
-	var hash, target, execRaw []byte
+	var hash, targetKey, target, execRaw []byte
 	var level, rtype, rvia string
 	var expired bool
-	err := row.Scan(&a.ID, &a.Status, &a.RequestedAt, &a.ExpiresAt, &decidedAt, &decidedBy, &a.Reason, &hash,
-		&rtype, &a.Requester.ID, &a.Requester.SponsorID, &rvia,
+	err := row.Scan(&a.ID, &a.Status, &a.RequestedAt, &a.ExpiresAt, &decidedAt, &decidedBy, &a.Reason, &hash, &targetKey,
+		&rtype, &a.Requester.ID, &a.Requester.SponsorID, &rvia, &a.RequesterSessionRef,
 		&a.RequestID, &a.SecretID, &a.VersionID, &a.SecretName, &a.SecretClass, &level, &a.Scope.ID, &a.RunnerID, &target, &execRaw, &a.Adopt, &expired)
 	if err != nil {
 		return Approval{}, err
@@ -118,7 +131,10 @@ func scanApproval(row pgx.Row) (Approval, error) {
 			return Approval{}, err
 		}
 		a.NetAllowlist = s.Destinations
-		a.Exec = &ApprovalExec{TemplateID: s.TemplateID, Digest: s.Digest, Mode: s.Mode}
+		a.Exec = &ApprovalExec{TemplateID: s.TemplateID, Digest: s.Digest, Mode: s.Mode, ReplacementVersionID: s.ReplacementVersionID}
+		if s.ReplacementVersionID != "" {
+			a.TargetKey = hex.EncodeToString(targetKey)
+		}
 		for k := range s.Params {
 			a.Exec.ParamNames = append(a.Exec.ParamNames, k)
 		}
@@ -144,6 +160,27 @@ func (r *Repo) GetApproval(ctx context.Context, org, id uuid.UUID) (Approval, er
 		return Approval{}, ErrUnavailable
 	}
 	return a, nil
+}
+
+// ApprovalOrg resolves an approval id to its organization, for every kind of
+// approval (deployment, rotation, retire share approval_requests). It is the
+// one read not scoped by an organization: the console uses it before any
+// session to send an approval link to the sign-in page of the right
+// organization. It returns the organization id only; an unknown id is
+// ErrNotFound.
+func (r *Repo) ApprovalOrg(ctx context.Context, id uuid.UUID) (uuid.UUID, error) {
+	if r == nil || r.pool == nil {
+		return uuid.Nil, ErrUnavailable
+	}
+	var org uuid.UUID
+	err := r.pool.QueryRow(ctx, `SELECT org_id FROM approval_requests WHERE id=$1`, id).Scan(&org)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return uuid.Nil, ErrNotFound
+	}
+	if err != nil {
+		return uuid.Nil, ErrUnavailable
+	}
+	return org, nil
 }
 
 // ListApprovals returns the newest approvals of org, undecided first.
@@ -182,9 +219,14 @@ type DecideInput struct {
 	ApprovalID     uuid.UUID
 	ApproverID     uuid.UUID
 	ApproverIsUser bool
-	Approve        bool
-	Reason         string
-	BindingHash    string
+	// DecisionVia and ApproverAAL come from the authenticated server context,
+	// never from the decision body or the external gate event.
+	DecisionVia audit.ActorVia
+	ApproverAAL int
+	Approve     bool
+	Reason      string
+	BindingHash string
+	TargetKey   string
 }
 
 type DecideResult struct {
@@ -225,23 +267,27 @@ func (r *Repo) Decide(ctx context.Context, in DecideInput) (DecideResult, error)
 		return DecideResult{}, ErrUnavailable
 	}
 	var (
-		reqRow, secretID, versionID, runnerID uuid.UUID
-		status, rtype, rid, rsponsor, rvia    string
-		requestID, level                      string
-		scopeID                               uuid.UUID
-		stored, targetJSON, execJSON          []byte
-		expired, isAdopt                      bool
+		reqRow, secretID, versionID, runnerID    uuid.UUID
+		status, rtype, rid, rsponsor, rvia       string
+		requestID, level                         string
+		scopeID                                  uuid.UUID
+		stored, targetJSON, execJSON             []byte
+		storedTarget, requestTarget, requestHash []byte
+		expired, isAdopt                         bool
 	)
 	err = tx.QueryRow(ctx, `SELECT a.deployment_request_id,a.status,a.binding_hash,a.requester_type,a.requester_id,a.requester_sponsor_id,a.requester_via,
-	 a.expires_at < clock_timestamp(),d.request_id,d.secret_id,d.version_id,d.runner_id,d.secret_scope_level,d.secret_scope_id,d.target,d.exec,d.adoption
+	 a.expires_at < clock_timestamp(),d.request_id,d.secret_id,d.version_id,d.runner_id,d.secret_scope_level,d.secret_scope_id,d.target,d.exec,d.adoption,a.target_key,d.target_key,d.request_hash
 	 FROM approval_requests a JOIN deployment_requests d ON d.org_id=a.org_id AND d.id=a.deployment_request_id
 	 WHERE a.org_id=$1 AND a.id=$2 FOR UPDATE OF a`, in.OrgID, in.ApprovalID).Scan(&reqRow, &status, &stored, &rtype, &rid, &rsponsor, &rvia, &expired,
-		&requestID, &secretID, &versionID, &runnerID, &level, &scopeID, &targetJSON, &execJSON, &isAdopt)
+		&requestID, &secretID, &versionID, &runnerID, &level, &scopeID, &targetJSON, &execJSON, &isAdopt, &storedTarget, &requestTarget, &requestHash)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return DecideResult{}, ErrNotFound
 	}
 	if err != nil {
 		return DecideResult{}, ErrUnavailable
+	}
+	if err = checkDecisionProfile(audit.ActorVia(rvia), in); err != nil {
+		return DecideResult{}, err
 	}
 	if status != "requested" {
 		return DecideResult{}, ErrAlreadyDecided
@@ -277,6 +323,34 @@ func (r *Repo) Decide(ctx context.Context, in DecideInput) (DecideResult, error)
 		}
 		recomputed = execBinding(in.OrgID, secretID, versionID, runnerID, scope.String(), snap, rtype, rid, rsponsor, rvia)
 	}
+	pair := snap.ReplacementVersionID != ""
+	var replacementID uuid.UUID
+	if pair {
+		if !r.versionPairs.Enabled() {
+			return DecideResult{}, ErrRefused
+		}
+		if in.DecisionVia != audit.ViaConsole {
+			return DecideResult{}, ErrDecisionChannel
+		}
+		if in.ApproverAAL != 2 {
+			return DecideResult{}, ErrDecisionAAL
+		}
+		if replacementID, err = uuid.Parse(snap.ReplacementVersionID); err != nil || replacementID == uuid.Nil || replacementID == versionID {
+			return DecideResult{}, ErrBindingMismatch
+		}
+		recomputed = execPairBinding(recomputed, requestID, snap.ReplacementVersionID)
+		canonical, err := json.Marshal(snap)
+		if err != nil {
+			return DecideResult{}, ErrBindingMismatch
+		}
+		expectedTarget := execPairTargetKey(in.OrgID, secretID, versionID, runnerID, canonical)
+		shownTarget, err := hex.DecodeString(in.TargetKey)
+		if err != nil || !equalHash(expectedTarget[:], shownTarget) ||
+			!equalHash(expectedTarget[:], storedTarget) || !equalHash(expectedTarget[:], requestTarget) ||
+			!equalHash(recomputed[:], requestHash) {
+			return DecideResult{}, ErrBindingMismatch
+		}
+	}
 	if !equalHash(stored, shown) || !equalHash(stored, recomputed[:]) {
 		return DecideResult{}, ErrBindingMismatch
 	}
@@ -302,6 +376,7 @@ func (r *Repo) Decide(ctx context.Context, in DecideInput) (DecideResult, error)
 			return DecideResult{}, ErrRefused
 		}
 		host.ID = runnerID.String()
+		var ex *runnerproto.Exec
 		// A human approval lifts the "needs approval" outcome only. Hosts that
 		// policy refuses outright (production on a shared UID, unknown
 		// attributes) stay refused, and so do providers the runner cannot use.
@@ -313,6 +388,19 @@ func (r *Repo) Decide(ctx context.Context, in DecideInput) (DecideResult, error)
 			if terr != nil || lt.digest != snap.Digest || secret.provider != runnerproto.ProviderBuiltin ||
 				(secret.class == "prod" && (!host.AttributesKnown || host.UIDShared)) {
 				return DecideResult{}, ErrRefused
+			}
+			ex = execJob(snap)
+			if pair {
+				if !r.versionPairAllowed(host, secret, lt) {
+					return DecideResult{}, ErrRefused
+				}
+				req.VersionID = replacementID
+				replacement, err := loadSecret(ctx, tx, req)
+				if err != nil || replacement.providerVersion == secret.providerVersion {
+					return DecideResult{}, ErrRefused
+				}
+				ex.ReplacementVersion = replacement.providerVersion
+				ex.ReplacementFingerprint = replacement.fingerprint
 			}
 		} else if isAdopt {
 			if _, perr := EvaluateAdoption(Policy{}, host, secretID, secret.class, target); perr != nil || secret.provider != runnerproto.ProviderBuiltin {
@@ -333,7 +421,7 @@ func (r *Repo) Decide(ctx context.Context, in DecideInput) (DecideResult, error)
 			return DecideResult{}, ErrRefused
 		}
 		if isExec {
-			res.JobID, err = insertExecJob(ctx, tx, in.OrgID, runnerID, reqRow, requestID, secretID, versionID, secret, execJob(snap))
+			res.JobID, err = insertExecJob(ctx, tx, in.OrgID, runnerID, reqRow, requestID, secretID, versionID, secret, ex)
 		} else if isAdopt {
 			res.JobID, err = storeJob(ctx, tx, in.OrgID, runnerID, reqRow, requestID, secretID, versionID, secret, runnerproto.ActionAdopt, target, nil)
 		} else {
@@ -376,4 +464,17 @@ func (r *Repo) Decide(ctx context.Context, in DecideInput) (DecideResult, error)
 	}
 	r.journal.LogCommitted(ctx, written)
 	return res, nil
+}
+
+func checkDecisionProfile(requesterVia audit.ActorVia, in DecideInput) error {
+	if requesterVia != "bb-plugin" {
+		return nil
+	}
+	if in.DecisionVia != audit.ViaConsole {
+		return ErrDecisionChannel
+	}
+	if in.ApproverAAL != 2 {
+		return ErrDecisionAAL
+	}
+	return nil
 }

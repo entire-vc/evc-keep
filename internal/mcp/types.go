@@ -27,7 +27,9 @@ type Secret struct {
 	CurrentVersion string     `json:"current_version,omitempty"`
 	CreatedAt      time.Time  `json:"created_at"`
 	UpdatedAt      time.Time  `json:"updated_at"`
-	ExpiresAt      *time.Time `json:"expires_at,omitempty"`
+	ExpiresAt      *time.Time `json:"expires_at"`
+	RotateEvery    *int64     `json:"rotate_every"`
+	RotationDueAt  *time.Time `json:"rotation_due_at"`
 	Owner          string     `json:"owner,omitempty"`
 }
 
@@ -84,10 +86,24 @@ type DeployResult struct {
 	Approval    *DeployApproval `json:"approval,omitempty"`
 }
 
-// CarrierTarget is Carrier.target{kind,path}.
+// deployNotReady carries only local guidance and an optional approval
+// reference for a request that Keep has already accepted.
+type deployNotReady struct {
+	OK         bool            `json:"ok"`
+	ErrorClass string          `json:"error_class"`
+	Reason     string          `json:"reason"`
+	Message    string          `json:"message"`
+	RequestID  string          `json:"request_id,omitempty"`
+	Approval   *DeployApproval `json:"approval,omitempty"`
+}
+
+func (r *deployNotReady) Error() string { return r.Message }
+
+// CarrierTarget is Carrier.target{kind,path} with optional field for yaml-scalar.
 type CarrierTarget struct {
-	Kind string `json:"kind"`
-	Path string `json:"path"`
+	Kind  string `json:"kind"`
+	Path  string `json:"path"`
+	Field string `json:"field,omitempty"`
 }
 
 // Carrier is the §4.3 Carrier row: where a secret is laid, never what it is.

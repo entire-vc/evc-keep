@@ -100,6 +100,34 @@ func TestRoundTrip(t *testing.T) {
 	}
 }
 
+func TestExecVersionPairScopes(t *testing.T) {
+	k := newKeys(t)
+	for _, scope := range []string{ProdScope, "dev"} {
+		j := execJob(t)
+		j.Secret.Scope = scope
+		j.Exec.Params = nil
+		j.Exec.ReplacementVersion = "8"
+		j.Exec.ReplacementFingerprint = "kfp1:s1:bcdefghijklmnopq"
+		signed, err := k.signer.Sign(j)
+		if err != nil {
+			t.Fatalf("sign %s pair: %v", scope, err)
+		}
+		got, err := VerifyJob(signed, k.trust, me, t0.Add(time.Minute), NewMemJournal())
+		if err != nil || got.Secret.Scope != scope || got.Exec.ReplacementVersion != j.Exec.ReplacementVersion {
+			t.Fatalf("verify %s pair: %v", scope, err)
+		}
+		j.Secret.Provider = "onepassword"
+		if err := j.Validate(); err == nil {
+			t.Fatal("external provider accepted")
+		}
+		j.Secret.Provider = ProviderBuiltin
+		j.Secret.Scope = "staging"
+		if err := j.Validate(); err == nil {
+			t.Fatal("unsupported scope accepted")
+		}
+	}
+}
+
 // Guard: tampering with any signed field is refused. Every field of the job
 // is mutated in turn by reflection, so a field added later without being
 // covered by the encoding makes this test fail (the mutation would pass).
@@ -1396,7 +1424,7 @@ func TestHostPolicyFieldRules(t *testing.T) {
 	}
 }
 
-// Guard (threat model 7.1, card e1f0d8e5): the echo-name list can never be
+// Guard (threat model §7.1): the echo-name list can never be
 // complete, so the first layer is the shape of the name. A rule lists only
 // credential-shaped names unless the administrator sets
 // allow_non_credential_name on that rule, and a rule that does is reported
@@ -1423,8 +1451,8 @@ func TestHostPolicyCredentialShapedFields(t *testing.T) {
 	if err := rule(false, TargetMCPConfig, "mcpServers.x.env.STRIPE_KEY").Validate(); err != nil {
 		t.Errorf("mcp key with a credential-shaped last segment: %v", err)
 	}
-	// Names the review found echoing their value (card e1f0d8e5), plus the
-	// unconfirmed ones named there, and plain custom names.
+	// Names known to echo their value, plus the
+	// unconfirmed ones listed alongside them, and plain custom names.
 	notCredential := []string{
 		"LINT", "MAKE", "MAKE_COMMAND", "OBJCPLUS_INCLUDE_PATH", "RSYNC_RSH",
 		"DOCKER_DEFAULT_PLATFORM", "DOCKER_CERT_PATH", "COMPOSE_FILE", "COMPOSE_ENV_FILES",
@@ -1474,7 +1502,7 @@ func TestHostPolicyCredentialShapedFields(t *testing.T) {
 	}
 	for _, f := range []string{
 		"PYTHONWARNINGS", "LD_PRELOAD", "GIT_DIR", "PATH",
-		// the names found echoing their value by the review of card e1f0d8e5
+		// the names found echoing their value in earlier reviews
 		"LINT", "MAKE", "MAKE_COMMAND", "OBJCPLUS_INCLUDE_PATH", "RSYNC_RSH",
 		"DOCKER_DEFAULT_PLATFORM", "DOCKER_CERT_PATH", "COMPOSE_FILE", "COMPOSE_ENV_FILES",
 		"PERL_SIGNALS", "RUBY_GC_HEAP_INIT_SLOTS", "RUBY_GC_HEAP_GROWTH_FACTOR",
@@ -1755,6 +1783,78 @@ func TestResolveHealth(t *testing.T) {
 	outside.Path = "/home/agent/.env"
 	if h := ResolveHealth(p, outside); h != (HealthCheck{}) {
 		t.Fatalf("path outside prefix: got %+v, want zero value", h)
+	}
+}
+
+// Guard: two rules sharing a path prefix must never cross-match a field from
+// rule A with a consumer or healthcheck from rule B.
+func TestHostPolicyCrossRuleIsolation(t *testing.T) {
+	p := HostPolicy{
+		Version:           1,
+		AgentUIDs:         []int64{1000},
+		AgentGIDs:         []int64{1000},
+		MaxDeploysPerHour: 10,
+		Targets: []TargetRule{
+			{
+				Kind:         TargetEnvFile,
+				PathPrefixes: []string{"/etc/keep"},
+				Fields:       []string{"SERVICE_A_KEY"},
+				Units:        []string{"systemd:service-a.service"},
+				Health:       HealthCheck{Kind: HealthKindUnitActive, SettleSeconds: 2},
+			},
+			{
+				Kind:         TargetEnvFile,
+				PathPrefixes: []string{"/etc/keep"},
+				Fields:       []string{"SERVICE_B_KEY"},
+				Units:        []string{"systemd:service-b.service"},
+				Health:       HealthCheck{Kind: HealthKindUnitActive, SettleSeconds: 9},
+			},
+		},
+	}
+	if err := p.Validate(); err != nil {
+		t.Fatalf("policy validate: %v", err)
+	}
+
+	crossTarget := Target{
+		Kind:     TargetEnvFile,
+		Path:     "/etc/keep/shared.env",
+		Field:    "SERVICE_A_KEY",
+		Consumer: "systemd:service-b.service",
+		Mode:     0o600,
+		UID:      1001,
+		GID:      1001,
+	}
+	if h := ResolveHealth(p, crossTarget); h != (HealthCheck{}) {
+		t.Fatalf("ResolveHealth cross-matched field A with consumer B: got %+v", h)
+	}
+	if consumerAllowed(p, crossTarget) {
+		t.Fatal("consumerAllowed cross-matched field A with consumer B")
+	}
+	j := deployJob(t)
+	j.Target = crossTarget
+	if err := Check(j, p); err == nil {
+		t.Fatal("Check allowed cross-matched field A with consumer B")
+	}
+
+	// Same rule matches return that rule's consumer allowance and healthcheck.
+	validA := crossTarget
+	validA.Consumer = "systemd:service-a.service"
+	if h := ResolveHealth(p, validA); h.SettleSeconds != 2 {
+		t.Fatalf("rule A health = %+v, want SettleSeconds=2", h)
+	}
+	j.Target = validA
+	if err := Check(j, p); err != nil {
+		t.Fatalf("same-rule A deploy refused: %v", err)
+	}
+
+	validB := crossTarget
+	validB.Field = "SERVICE_B_KEY"
+	if h := ResolveHealth(p, validB); h.SettleSeconds != 9 {
+		t.Fatalf("rule B health = %+v, want SettleSeconds=9", h)
+	}
+	j.Target = validB
+	if err := Check(j, p); err != nil {
+		t.Fatalf("same-rule B deploy refused: %v", err)
 	}
 }
 

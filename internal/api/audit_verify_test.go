@@ -7,9 +7,12 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/entire-vc/evc-keep/internal/audit"
 	"github.com/entire-vc/evc-keep/internal/identity"
+	"github.com/entire-vc/evc-keep/internal/obs"
+	"github.com/entire-vc/evc-keep/internal/tenancy"
 	"github.com/entire-vc/evc-keep/internal/testutil/canary"
 	"github.com/entire-vc/evc-keep/internal/testutil/pgscratch"
 )
@@ -54,7 +57,7 @@ func newAuditRecord(org string, mutate func(*audit.Record)) audit.Record {
 // the type declaration alone.
 func TestAuditVerify_CleanChainNeverCarriesRecordContent(t *testing.T) {
 	f := newRouteFixture(t)
-	user := f.mustUser("reader")
+	user := f.mustAdmin("admin")
 	bearer := f.mustToken(identity.KindUser, user.ID, "org:"+f.org.ID.String())
 
 	c := canary.New()
@@ -104,7 +107,7 @@ func TestAuditVerify_CleanChainNeverCarriesRecordContent(t *testing.T) {
 // {ok:false, break_kind:"hash", ...} naming the tampered record.
 func TestAuditVerify_ReportsCleanAndTamperedChains(t *testing.T) {
 	f := newRouteFixture(t)
-	user := f.mustUser("reader")
+	user := f.mustAdmin("admin")
 	bearer := f.mustToken(identity.KindUser, user.ID, "org:"+f.org.ID.String())
 	j := audit.NewJournal(f.pool)
 
@@ -175,7 +178,7 @@ func TestAuditVerify_ReportsCleanAndTamperedChains(t *testing.T) {
 // at all.
 func TestAuditVerify_BrokenIDIsNeverRaw(t *testing.T) {
 	f := newRouteFixtureOn(t, scratchPool(t))
-	user := f.mustUser("reader")
+	user := f.mustAdmin("admin")
 	bearer := f.mustToken(identity.KindUser, user.ID, "org:"+f.org.ID.String())
 	j := audit.NewJournal(f.pool)
 
@@ -224,5 +227,71 @@ func TestAuditVerify_BrokenIDIsNeverRaw(t *testing.T) {
 	}
 	if body.BrokenID != audit.MalformedID {
 		t.Error("broken_id is not the fixed placeholder")
+	}
+}
+
+func TestAuditVerify_AuthorizationAndPerOrgRateLimit(t *testing.T) {
+	f := newRouteFixture(t)
+	admin := f.mustAdmin("admin")
+	otherAdmin := f.mustAdmin("other-admin")
+	member := f.mustUser("member")
+	if _, err := f.tr.CreateMembership(f.ctx, f.org.ID, member.ID, tenancy.Org(f.org.ID), string(identity.RoleMember)); err != nil {
+		t.Fatalf("grant member role: %v", err)
+	}
+	ws, err := f.tr.CreateWorkspace(f.ctx, f.org.ID, "ws")
+	if err != nil {
+		t.Fatalf("create ws: %v", err)
+	}
+	proj, err := f.tr.CreateProject(f.ctx, f.org.ID, ws.ID, "proj")
+	if err != nil {
+		t.Fatalf("create proj: %v", err)
+	}
+
+	adminToken := f.mustToken(identity.KindUser, admin.ID, "org:"+f.org.ID.String())
+	otherAdminToken := f.mustToken(identity.KindUser, otherAdmin.ID, "org:"+f.org.ID.String())
+	memberToken := f.mustToken(identity.KindUser, member.ID, "org:"+f.org.ID.String())
+	projAdminToken := f.mustToken(identity.KindUser, admin.ID, "proj:"+proj.ID.String())
+
+	path := "/orgs/" + f.org.ID.String() + "/audit/verify"
+
+	// Non-admin member and proj-scoped admin token both get 403 and do not consume org verify budget.
+	for i := 0; i < 3; i++ {
+		if rec := f.do(http.MethodGet, path, memberToken, nil); rec.Code != http.StatusForbidden {
+			t.Fatalf("non-admin member attempt %d status=%d, want 403", i, rec.Code)
+		}
+		if rec := f.do(http.MethodGet, path, projAdminToken, nil); rec.Code != http.StatusForbidden {
+			t.Fatalf("proj-scoped admin token attempt %d status=%d, want 403", i, rec.Code)
+		}
+	}
+
+	// Default 2/min burst=2: first two org-admin calls succeed (across distinct admin users too), third answers 429.
+	if rec := f.do(http.MethodGet, path, adminToken, nil); rec.Code != http.StatusOK {
+		t.Fatalf("admin call #1 status=%d, want 200 (%s)", rec.Code, rec.Body.String())
+	}
+	if rec := f.do(http.MethodGet, path, otherAdminToken, nil); rec.Code != http.StatusOK {
+		t.Fatalf("otherAdmin call #2 status=%d, want 200 (%s)", rec.Code, rec.Body.String())
+	}
+	limited := f.do(http.MethodGet, path, adminToken, nil)
+	if limited.Code != http.StatusTooManyRequests {
+		t.Fatalf("call #3 status=%d, want 429 (%s)", limited.Code, limited.Body.String())
+	}
+	if limited.Header().Get("Retry-After") == "" {
+		t.Fatal("429 response missing Retry-After header")
+	}
+
+	// Independent clock / configurable limit via Deps works cleanly.
+	now := time.Unix(1_700_000_000, 0)
+	f.router = NewRouter(obs.New(f.logbuf), f.pool, Deps{
+		AuditVerifyLimit: CatalogLimit{PerMinute: 2, Burst: 1, Now: func() time.Time { return now }},
+	})
+	if rec := f.do(http.MethodGet, path, adminToken, nil); rec.Code != http.StatusOK {
+		t.Fatalf("fresh configurable limiter call #1 status=%d, want 200", rec.Code)
+	}
+	if rec := f.do(http.MethodGet, path, adminToken, nil); rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("fresh configurable limiter call #2 status=%d, want 429", rec.Code)
+	}
+	now = now.Add(31 * time.Second)
+	if rec := f.do(http.MethodGet, path, adminToken, nil); rec.Code != http.StatusOK {
+		t.Fatalf("after refill status=%d, want 200", rec.Code)
 	}
 }

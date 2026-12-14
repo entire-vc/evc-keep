@@ -17,7 +17,7 @@ const samplePlist = `<?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0">
 <dict>
 	<key>Label</key>
-	<string>vc.entire.keep-runner</string>
+	<string>com.example.keep-runner</string>
 	<key>EnvironmentVariables</key>
 	<dict>
 		<key>OTHER</key>
@@ -31,7 +31,7 @@ const samplePlist = `<?xml version="1.0" encoding="UTF-8"?>
 
 func TestLaunchdEnvSetsKeyLeavesRestUntouched(t *testing.T) {
 	dir := realDir(t)
-	path := filepath.Join(dir, "vc.entire.keep-runner.plist")
+	path := filepath.Join(dir, "com.example.keep-runner.plist")
 	mustWriteFile(t, path, []byte(samplePlist), 0o600)
 
 	uids, gids := noAgents()
@@ -41,7 +41,7 @@ func TestLaunchdEnvSetsKeyLeavesRestUntouched(t *testing.T) {
 	got := string(mustReadFile(t, path))
 	for _, want := range []string{
 		"<key>Label</key>",
-		"<string>vc.entire.keep-runner</string>",
+		"<string>com.example.keep-runner</string>",
 		"<key>OTHER</key>",
 		"<string>untouched</string>",
 		"<key>RunAtLoad</key>",
@@ -115,7 +115,7 @@ const plistEmptyEnvDict = `<?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0">
 <dict>
 	<key>Label</key>
-	<string>vc.entire.keep-runner</string>
+	<string>com.example.keep-runner</string>
 	<key>EnvironmentVariables</key>
 	<dict/>
 	<key>Sockets</key>

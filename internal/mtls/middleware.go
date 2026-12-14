@@ -65,14 +65,14 @@ type CAResolver interface {
 	CACert(ctx context.Context, orgID uuid.UUID) (caCertDER []byte, ok bool, err error)
 }
 
-// RunnerChecker checks whether a runner is still active. Satisfied directly
-// by *internal/registry.Repo — internal/registry is outside the
+// RunnerChecker checks whether the certificate matches an active runner.
+// Satisfied directly by *internal/registry.Repo — internal/registry is outside the
 // zone-internals boundary, so internal/api and this package may depend on
 // it concretely; this interface exists for unit-testing this package's
 // certificate-parsing and chain-verification logic without a database, not
 // because the boundary requires it.
 type RunnerChecker interface {
-	CheckActive(ctx context.Context, orgID, runnerID uuid.UUID, certSerial string) error
+	CheckActive(ctx context.Context, orgID, runnerID uuid.UUID, host, certSerial string) error
 }
 
 var (
@@ -137,6 +137,9 @@ func verify(r *http.Request, ca CAResolver, runners RunnerChecker) (Principal, s
 		return Principal{}, "no_certificate", errNoCertificate
 	}
 	leaf := r.TLS.PeerCertificates[0]
+	if leaf.PublicKeyAlgorithm != x509.Ed25519 {
+		return Principal{}, "chain_verification_failed", errChainVerification
+	}
 
 	if len(leaf.Subject.Organization) != 1 {
 		return Principal{}, "malformed_subject", errMalformedSubject
@@ -178,7 +181,7 @@ func verify(r *http.Request, ca CAResolver, runners RunnerChecker) (Principal, s
 
 	serial := leaf.SerialNumber.String()
 	authenticated := Principal{OrgID: orgID, RunnerID: runnerID, Host: host, Serial: serial}
-	if err := runners.CheckActive(r.Context(), orgID, runnerID, serial); err != nil {
+	if err := runners.CheckActive(r.Context(), orgID, runnerID, host, serial); err != nil {
 		if errors.Is(err, registry.ErrRunnerRejected) {
 			return authenticated, "runner_rejected", err
 		}

@@ -83,6 +83,10 @@ func actualRoutes() map[string]bool {
 	for _, e := range routeTable(identity.NewRepo(nil), nil, nil, nil, nil, nil, "", nil, nil, nil) {
 		out[e.Method+" "+e.Pattern] = true
 	}
+	out["GET /console/connect"] = true
+	out["POST /console/connect"] = true
+	out["GET "+consoleMappingPath] = true
+	out["POST "+consoleMappingPath] = true
 	return out
 }
 

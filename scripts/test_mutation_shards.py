@@ -24,7 +24,7 @@ class ShardDrivers(unittest.TestCase):
             root = Path(tmp) / "repo"
             root.mkdir()
             sources = ({"internal/identity/" + name for name in
-                        ("token.go", "repo.go", "middleware.go", "rights.go", "principal.go")} |
+                        ("token.go", "repo.go", "middleware.go", "rights.go", "principal.go", "integration.go")} |
                        {"internal/obs/obs.go", "internal/testutil/canary/canary.go",
                         "test/security/identity_attack_test.go"}
                        if suite == "identity-attack" else

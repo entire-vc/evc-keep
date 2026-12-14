@@ -127,6 +127,18 @@ func Save(dir string, c Credential) error {
 	return nil
 }
 
+// SaveRenewedCertificate atomically replaces the verified client certificate
+// in an existing credential directory, leaving all key files intact.
+func SaveRenewedCertificate(dir string, cert *x509.Certificate) error {
+	if _, err := os.Lstat(dir); err != nil {
+		return err
+	}
+	if err := ensureSecureDir(dir); err != nil {
+		return err
+	}
+	return writeSecureFile(filepath.Join(dir, certFileName), cert.Raw)
+}
+
 // ensureSecureDir makes dir exist as a real (non-symlink) directory at mode
 // 0700, tightening its mode if it already exists wider. It refuses a dir
 // path that is a symlink or not a directory rather than writing through it.

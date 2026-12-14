@@ -96,8 +96,11 @@ type Options struct {
 	// lives on another system (a Mesh agent key). The core calls it once at
 	// start and never imports the provider itself: a plugin binary supplies it.
 	// A nil source or ok=false for a secret keeps the generated value; an error
-	// stops the start. Nil means this build has no such provider.
-	Rotators func(logger *slog.Logger) (RotatorSource, error)
+	// stops the start. Nil means this build has no such provider. tokens is
+	// the sealed Mesh service token (KEEP_MESH_SELF_ROTATE_ORG_ID, rotation
+	// or seal-only), already sealed from the bootstrap file when one is
+	// given, and nil when no such store is configured.
+	Rotators func(tokens RotatorTokenSource, logger *slog.Logger) (RotatorSource, error)
 	// SelfRotateEvery overrides config.MeshSelfRotate.Interval, for tests.
 	SelfRotateEvery time.Duration
 }
@@ -131,6 +134,9 @@ func Main(args []string, opts Options) int {
 	if len(args) > 1 && args[1] == "issue-admin-token" {
 		return runIssueAdminToken(ctx, args[2:])
 	}
+	if len(args) > 1 && (args[1] == "provision-agent" || args[1] == "agent-grants") {
+		return runAgentCommand(ctx, args[1], args[2:])
+	}
 
 	if len(args) > 1 && args[1] == "offline-transfer" {
 		return runOfflineTransfer(ctx, args[2:])
@@ -142,6 +148,28 @@ func Main(args []string, opts Options) int {
 
 	if len(args) > 1 && args[1] == "set-deploy-policy" {
 		return runSetDeployPolicy(ctx, args[2:])
+	}
+
+	if len(args) > 1 && args[1] == "console-2fa" {
+		return runConsole2FA(ctx, args[2:])
+	}
+
+	if len(args) > 1 && args[1] == "console-2fa-reset" {
+		return runConsole2FAReset(ctx, args[2:])
+	}
+	if len(args) > 1 && args[1] == "org-admin" {
+		return runOrgAdmin(ctx, args[2:])
+	}
+	if len(args) > 1 && args[1] == "console-oidc" {
+		return runConsoleOIDC(ctx, args[2:])
+	}
+
+	if len(args) > 1 && args[1] == "purge-keks" {
+		return runPurgeKEKs(ctx, logger, args[2:])
+	}
+
+	if len(args) > 1 && args[1] == "rotate-root-key" {
+		return runRotateRootKey(ctx, logger, args[2:])
 	}
 
 	return runServe(ctx, logger, opts)
@@ -278,6 +306,10 @@ func runServe(ctx context.Context, logger *slog.Logger, opts Options) int {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
+	if err := checkRotatorOrigin(opts, cfg.MeshSelfRotate.URL, os.LookupEnv); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
 	serverCert, err := serverTLSCert(cfg, logger)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "runner TLS listener certificate:", err)
@@ -367,11 +399,25 @@ func runServe(ctx context.Context, logger *slog.Logger, opts Options) int {
 	if input != nil {
 		inputAPI = input
 	}
-	deployments := deployment.NewRepo(pool, audit.NewJournal(pool).WithLogger(logger))
-	carrierSvc := carriers.NewService(pool)
+	versionPairs := registry.ExecVersionPairPolicy{Production: cfg.ExecVersionPairs, Nonprod: cfg.NonprodExecVersionPairs}
+	deployments := deployment.NewRepo(pool, audit.NewJournal(pool).WithLogger(logger)).WithExecVersionPairPolicy(versionPairs)
+	carrierSvc := carriers.NewService(pool).WithJournal(audit.NewJournal(pool).WithLogger(logger))
+	// The actor check runs before anything is sealed: a refused start must not
+	// leave a bootstrap token in the store, where the next start would keep it
+	// and ignore a corrected bootstrap file.
+	if err := checkSelfRotateActor(expiryCtx, cfg, opts, pool, local.MeshVault(), logger); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	// Sealed before the rotators are built: they may take their token from it.
+	svcToken, err := sealSvcToken(expiryCtx, cfg, opts, local, logger)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
 	var rotators RotatorSource
 	if opts.Rotators != nil {
-		if rotators, err = opts.Rotators(logger); err != nil {
+		if rotators, err = opts.Rotators(rotatorTokens(svcToken), logger); err != nil {
 			// The plugin's own text is not printed: it is not Keep's to vouch for.
 			fmt.Fprintln(os.Stderr, "refusing to start: the rotation key provider configuration was refused by the plugin")
 			return 1
@@ -380,22 +426,18 @@ func runServe(ctx context.Context, logger *slog.Logger, opts Options) int {
 	rotations := newRotations(rotators, pool, local, deployments, carrierSvc, logger)
 	go runPendingLayouts(expiryCtx, wireRotationInput(input, rotations, pool, logger))
 	go runPendingLayouts(expiryCtx, rotationResumeSweep(rotations, logger))
-	gates, err := wireMeshGate(expiryCtx, cfg, opts, pool, local.MeshVault(), deployments, rotations, logger)
+	gates, err := wireMeshGate(expiryCtx, cfg, opts, pool, local.MeshVault(), deployments, rotations, carrierSvc, logger)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
-	if err := checkSelfRotateActor(expiryCtx, cfg, opts, pool, local.MeshVault(), logger); err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		return 1
-	}
 	restarts := restartQueue(pool, cfg.RestartLanes, logger)
-	if err := wireSelfRotate(expiryCtx, cfg, opts, local, restarts, logger); err != nil {
+	if err := wireSelfRotate(expiryCtx, cfg, opts, svcToken, restarts, logger); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
 	deps := api.Deps{
-		Jobs:        dispatch.New(pool, audit.NewJournal(pool).WithLogger(logger), orgs, local),
+		Jobs:        dispatch.New(pool, audit.NewJournal(pool).WithLogger(logger), orgs, local).WithExecVersionPairPolicy(versionPairs),
 		Input:       inputAPI,
 		Deployments: deployments,
 		Restarts:    restarts,
@@ -404,20 +446,32 @@ func runServe(ctx context.Context, logger *slog.Logger, opts Options) int {
 		PublicURL:   cfg.PublicURL,
 		Notifier:    telegramNotifier(cfg.PublicURL, logger),
 		Identity:    identity.NewRepo(pool),
+		ConsoleTOTP: consoleTOTP{local.TOTPVault()},
 		Catalog:     api.CatalogLimit{PerMinute: cfg.CatalogRatePerMinute, Burst: cfg.CatalogBurst},
 		Tokens:      enrolltoken.NewRepo(pool),
 		Runners:     registry.NewRepo(pool),
 		Certs:       orgpkiCertIssuer{repo: orgs},
 		CA:          orgpkiCAResolver{repo: orgs},
+
+		ConsoleAlerts: local.AlertChannels(),
 	}
+	if versionPairs.Enabled() {
+		deps.Exec = deployments
+	}
+	deps.TrustedProxies = cfg.TrustedProxies
 	deps.Mesh = meshDeps(cfg, pool, local, auditor, gates, journal, logger)
 	go runMeshSync(expiryCtx, cfg, pool, local, logger)
 	handler := api.NewRouter(logger, pool, deps)
 
-	srv := newHTTPServer(cfg.HTTPAddr, handler, logger)
+	plainHandler := api.NewHealthRouter(logger, pool)
+	if cfg.BehindTLSProxy {
+		plainHandler = handler
+	}
+	srv := newHTTPServer(cfg.HTTPAddr, plainHandler, logger)
 
 	tlsSrv := newHTTPServer(cfg.RunnerAddr, handler, logger)
 	tlsSrv.TLSConfig = &tls.Config{
+		MinVersion:   tls.VersionTLS12,
 		Certificates: []tls.Certificate{serverCert},
 		// Every org has its own CA, unknowable until a presented
 		// certificate's own claimed org_id is read — so this listener
@@ -538,7 +592,18 @@ func meshDeps(cfg config.Config, pool *pgxpool.Pool, local *builtin.Local, outco
 type gateSource struct {
 	dep *deployment.Repo
 	rot any // the rotation service, when there is one
+	car any // the carrier service, for carrier retire approvals
 }
+
+// retireApprovals is the carrier service's side of a retire approval.
+type retireApprovals interface {
+	GetRetireApproval(ctx context.Context, org, id uuid.UUID) (deployment.Approval, error)
+	DecideRetire(ctx context.Context, in deployment.DecideInput) (deployment.DecideResult, error)
+}
+
+// The carrier service must keep fitting retireApprovals: gateSource reaches
+// it through an interface assertion that would otherwise fail silently.
+var _ retireApprovals = (*carriers.Service)(nil)
 
 // rotationApprovals is the rotation service's side of an approval.
 type rotationApprovals interface {
@@ -553,12 +618,24 @@ func (g gateSource) GetApproval(ctx context.Context, org, id uuid.UUID) (deploym
 			return a, err
 		}
 	}
+	if ca, ok := g.car.(retireApprovals); ok {
+		a, err := ca.GetRetireApproval(ctx, org, id)
+		if !errors.Is(err, deployment.ErrNotFound) {
+			return a, err
+		}
+	}
 	return g.dep.GetApproval(ctx, org, id)
 }
 
 func (g gateSource) Decide(ctx context.Context, in deployment.DecideInput) (deployment.DecideResult, error) {
 	if ra, ok := g.rot.(rotationApprovals); ok {
 		res, err := ra.DecideRotation(ctx, in)
+		if !errors.Is(err, deployment.ErrNotFound) {
+			return res, err
+		}
+	}
+	if ca, ok := g.car.(retireApprovals); ok {
+		res, err := ca.DecideRetire(ctx, in)
 		if !errors.Is(err, deployment.ErrNotFound) {
 			return res, err
 		}

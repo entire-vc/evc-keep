@@ -143,11 +143,10 @@ func TestYAMLObserveReadOnlyAndWriteDenied(t *testing.T) {
 	if _, found, err := Observe(tg, owner, nil, nil, k); err != nil || found {
 		t.Fatal("missing YAML field was found")
 	}
-	tg.Field = "service.API_KEY"
 	v = secret.New([]byte(c.Value(2)))
 	defer v.Wipe()
-	if _, err := Write(tg, v, nil, nil, k); !errors.Is(err, ErrPolicy) || !strings.Contains(err.Error(), "read-only") {
-		t.Fatal("YAML write was not explicitly refused")
+	if _, err := Write(tg, v, nil, nil, k); !errors.Is(err, ErrWrite) {
+		t.Fatal("YAML write to missing field was not refused")
 	}
 	for i, p := range paths {
 		after, err := os.Stat(p)

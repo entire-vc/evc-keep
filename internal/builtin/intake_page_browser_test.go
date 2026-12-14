@@ -94,7 +94,7 @@ func TestIntakePageBrowserLifecycle(t *testing.T) {
 	}
 	var logs pageLogBuffer
 	f.provider.log = obs.New(&logs)
-	h := api.NewRouter(obs.New(&logs), pool, api.Deps{Input: f.svc})
+	h := api.NewRouter(obs.New(&logs), pool, api.Deps{Input: f.svc, IntakeIPLimit: api.CatalogLimit{PerMinute: 1000, Burst: 1000}})
 	var mu sync.Mutex
 	var surfaceLeak, badMutation bool
 	var posts int

@@ -56,7 +56,7 @@ func TestRestartArgv(t *testing.T) {
 		uid      int64
 		want     []string
 	}{
-		{"launchd:com.entire.svc", 501, []string{"/bin/launchctl", "kickstart", "-k", "user/501/com.entire.svc"}},
+		{"launchd:com.example.svc", 501, []string{"/bin/launchctl", "kickstart", "-k", "user/501/com.example.svc"}},
 		{"systemd:svc.service", 0, []string{"/usr/bin/systemctl", "restart", "svc.service"}},
 	}
 	for _, c := range cases {
@@ -111,12 +111,12 @@ func TestUnitActiveDetectsCrashAfterSettle(t *testing.T) {
 func TestUnitActiveLaunchdListErrorAfterSettle(t *testing.T) {
 	r := &fakeRunner{
 		results: [][]byte{nil, nil},
-		errs:    []error{nil, errors.New(`Could not find service "com.entire.crasher" in domain for uid 501`)},
+		errs:    []error{nil, errors.New(`Could not find service "com.example.crasher" in domain for uid 501`)},
 	}
-	if err := restart(context.Background(), r, "launchd:com.entire.crasher", 501); err != nil {
+	if err := restart(context.Background(), r, "launchd:com.example.crasher", 501); err != nil {
 		t.Fatalf("restart: %v", err)
 	}
-	ok, err := runUnitActive(context.Background(), r, "launchd:com.entire.crasher", 501, time.Millisecond)
+	ok, err := runUnitActive(context.Background(), r, "launchd:com.example.crasher", 501, time.Millisecond)
 	if err != nil {
 		t.Fatalf("runUnitActive: unexpected error %v", err)
 	}
@@ -142,15 +142,15 @@ func TestUnitActiveReportsRunning(t *testing.T) {
 // carries only fixed, non-consumer-controlled keys, and a "PID" entry
 // names the job running.
 func TestUnitActiveLaunchd(t *testing.T) {
-	r := &fakeRunner{results: [][]byte{[]byte("{\n\t\"PID\" = 4242;\n\t\"Label\" = \"com.entire.svc\";\n}\n")}, errs: []error{nil}}
-	ok, err := runUnitActive(context.Background(), r, "launchd:com.entire.svc", 501, time.Millisecond)
+	r := &fakeRunner{results: [][]byte{[]byte("{\n\t\"PID\" = 4242;\n\t\"Label\" = \"com.example.svc\";\n}\n")}, errs: []error{nil}}
+	ok, err := runUnitActive(context.Background(), r, "launchd:com.example.svc", 501, time.Millisecond)
 	if err != nil {
 		t.Fatalf("runUnitActive: %v", err)
 	}
 	if !ok {
 		t.Fatalf("runUnitActive: want active=true, got false")
 	}
-	want := []string{"/bin/launchctl", "list", "com.entire.svc"}
+	want := []string{"/bin/launchctl", "list", "com.example.svc"}
 	if len(r.argvs) != 1 || len(r.argvs[0]) != len(want) {
 		t.Fatalf("expected a launchctl list call %v, got %v", want, r.argvs)
 	}
@@ -162,8 +162,8 @@ func TestUnitActiveLaunchd(t *testing.T) {
 }
 
 func TestUnitActiveLaunchdNotRunning(t *testing.T) {
-	r := &fakeRunner{results: [][]byte{[]byte("{\n\t\"Label\" = \"com.entire.svc\";\n\t\"LastExitStatus\" = 0;\n}\n")}, errs: []error{nil}}
-	ok, err := runUnitActive(context.Background(), r, "launchd:com.entire.svc", 501, time.Millisecond)
+	r := &fakeRunner{results: [][]byte{[]byte("{\n\t\"Label\" = \"com.example.svc\";\n\t\"LastExitStatus\" = 0;\n}\n")}, errs: []error{nil}}
+	ok, err := runUnitActive(context.Background(), r, "launchd:com.example.svc", 501, time.Millisecond)
 	if err != nil {
 		t.Fatalf("runUnitActive: %v", err)
 	}

@@ -137,10 +137,12 @@ func TestE2ESameActorRefusesStart(t *testing.T) {
 	if err := os.WriteFile(svcFile, []byte("ext_"+c.Value(2)+"\n"), 0o600); err != nil {
 		t.Fatal("token fixture write failed")
 	}
+	// One root key for both starts, as on a real host.
+	rootKey := rootKeyFile(t)
 	env := func(account string) []string {
 		return []string{
 			"KEEP_DATABASE_URL=" + roleDSN, "KEEP_HTTP_ADDR=" + freeAddr(t), "KEEP_RUNNER_ADDR=127.0.0.1:0",
-			"KEEP_ROOT_KEY_FILE=" + rootKeyFile(t), "KEEP_ROOT_KEY_ID=local-v1", "KEEP_DEV_EPHEMERAL_TLS=1",
+			"KEEP_ROOT_KEY_FILE=" + rootKey, "KEEP_ROOT_KEY_ID=local-v1", "KEEP_DEV_EPHEMERAL_TLS=1",
 			"KEEP_MESH_EXTENSION=1",
 			"KEEP_MESH_URL=" + m.srv.URL, "KEEP_MESH_PROJECT_ID=" + uuid.NewString(),
 			"KEEP_MESH_CANCEL_STATUS_ID=" + uuid.NewString(), "KEEP_MESH_TOKEN_FILE=" + gateFile,
@@ -159,10 +161,21 @@ func TestE2ESameActorRefusesStart(t *testing.T) {
 		t.Fatalf("same actor: /me %d times, other calls %v; want only the probe", n, other)
 	}
 	all := out
+	// The refused start sealed nothing: the operator's corrected bootstrap
+	// file is what the next start seals, not a token left by the refusal.
+	if strings.Contains(out, "sealed from bootstrap file") {
+		t.Fatalf("same actor: the refused start sealed the bootstrap token")
+	}
+	if err := os.WriteFile(svcFile, []byte("ext_"+c.Value(3)+"\n"), 0o600); err != nil {
+		t.Fatal("token fixture write failed")
+	}
 
 	out, running, code = serve(t, plugin, 6*time.Second, nil, env(uuid.NewString())...)
 	if !running || !strings.Contains(out, "keep-server listening") {
 		t.Fatalf("different actors: running=%v code=%d, want the server up: %q", running, code, out)
+	}
+	if !strings.Contains(out, "sealed from bootstrap file") {
+		t.Fatalf("different actors: the corrected bootstrap file was not sealed, an earlier token was kept: %q", out)
 	}
 	all += out
 

@@ -28,6 +28,11 @@ Usage:
   keep input-link <secret> [--ttl 30m] [--workspace ID] [--project ID]
   keep deploy <secret> --runner ID --target PATH --uid N --gid N [--kind env-file] [--field NAME] [--unit U] [--consumer C] [--mode 0600] [--request-id ID] [--wait 1m] [--json]
                                            exit 3: approval required, 4: result still pending
+  keep exec-template put <template> --binary PATH --secret-env NAME
+  keep exec-with-secret submit <secret> --runner ID --template ID --expected-version ID --replacement-version ID
+                                           [--request-id ID] [--workspace ID] [--project ID] [--json]
+  keep exec-with-secret status <request-id> [--json]
+                                           exit 3: approval required, 4: result still pending
   keep mcp [--server URL] [--org ID] [--token-file PATH]
                                            serves MCP tools on stdin/stdout: list_secrets, get_secret_meta,
                                            request_secret_input, deploy; no tool takes or returns a value
@@ -40,6 +45,10 @@ Usage:
                                            unknown_find, and sprawl holding an issued value, open an
                                            incident for a person; nothing is rotated. exit 1: findings,
                                            failed or pages that do not add up, 4: report still pending
+  keep carriers retire --secret ID --carrier ID [--request-id ID] [--json]
+                                           human org admin: takes a carrier out of management; its
+                                           history stays. A prod secret needs another admin's
+                                           approval. exit 3: approval required
   keep mesh uninstall <workspace_id> [--yes] [--json]
                                            org admin: removes a Mesh installation and crypto-erases
                                            every secret of the workspace; asks first unless --yes
@@ -80,6 +89,10 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer, getenv func(s
 		return runInputLink(rest, stdout, stderr, getenv)
 	case "deploy":
 		return runDeploy(rest, stdout, stderr, getenv)
+	case "exec-template":
+		return runExecTemplate(rest, stderr, getenv)
+	case "exec-with-secret":
+		return runExecWithSecret(rest, stdout, stderr, getenv)
 	case "login":
 		return runLoginSubcommand(rest, stdin, stderr, getenv)
 	case "list":

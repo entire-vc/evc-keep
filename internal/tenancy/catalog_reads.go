@@ -16,11 +16,11 @@ func (r *Repo) secretAt(ctx context.Context, org uuid.UUID, scope Scope, name st
 	var s SecretRef
 	s.Scope = scope
 	err := r.pool.QueryRow(ctx,
-		`SELECT id, org_id, name, class, type, store_id, provider_ref, description, status, created_at, updated_at
+		`SELECT id, org_id, name, class, type, store_id, provider_ref, description, status, created_at, updated_at, `+LifetimeColumns+`
 		 FROM secrets
 		 WHERE org_id = $1 AND scope_level = $2 AND scope_id = $3 AND name = $4`,
 		org, string(scope.Level), scope.ID, name,
-	).Scan(&s.ID, &s.OrgID, &s.Name, &s.Class, &s.Type, &s.StoreID, &s.ProviderRef, &s.Description, &s.Status, &s.CreatedAt, &s.UpdatedAt)
+	).Scan(&s.ID, &s.OrgID, &s.Name, &s.Class, &s.Type, &s.StoreID, &s.ProviderRef, &s.Description, &s.Status, &s.CreatedAt, &s.UpdatedAt, &s.ExpiresAt, &s.RotateEvery, &s.RotationDueAt)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return SecretRef{}, false, nil

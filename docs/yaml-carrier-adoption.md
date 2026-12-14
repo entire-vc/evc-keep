@@ -103,18 +103,148 @@ rule and an exact `adoption_targets` entry. Add these to the existing policy:
 
 This fragment is not a complete policy: retain version, agent identities and
 other required fields. Agent-owned or agent-writable paths are refused. Adopt
-also refuses consumer/unit fields. `yaml-scalar` supports adopt, verify and
-discovery; deploy and rotation refuse it before writing or queueing a writer.
+also refuses consumer/unit fields. By default `yaml-scalar` is read-only
+(adopt, verify and discovery); deploy and rotation refuse it fail-closed until
+explicitly opted in and promoted (see below).
+
+## Opt-in write and rotation (promotion from adoption)
+
+A bare `adopt` (`provenance: "adoption"`) never authorizes writing or rotating
+a `yaml-scalar` carrier. Rotation (`rotwire`) refuses any carrier whose
+`provenance` is `"adoption"`, and `adoption_rules` / `adoption_targets` never
+authorize `ActionDeploy`. Writing to a `yaml-scalar` file requires both
+explicit opt-in on the host and promotion through an approved deployment:
+
+1. **Host opt-in (`allow_write: true`):** add `"allow_write": true` to the
+   matching `yaml-scalar` rule in the runner's `HostPolicy.targets`:
+
+```json
+{
+  "targets": [
+    {
+      "kind": "yaml-scalar",
+      "path_prefixes": ["/srv/keep-yaml-probe"],
+      "fields": ["service.token"],
+      "allow_write": true
+    }
+  ]
+}
+```
+
+   `allow_write: true` is valid only on `kind: "yaml-scalar"`;
+   `HostPolicy.Validate()` rejects it on any other target kind. Without
+   `allow_write: true`, the runner refuses `ActionDeploy` fail-closed with
+   `policy_denied` and leaves the file untouched.
+2. **Server deploy policy:** add a `deployment_policies` rule in `rules`
+   permitting `kind: "yaml-scalar"` under that path prefix for the secret and
+   runner (`adoption_rules` alone is insufficient).
+3. **Promotion (`provenance: adoption -> deployment`):** run an approved
+   `POST /v1/deployments` for the current version and register the confirmed
+   destination with `POST /orgs/{org_id}/secrets/{secret_id}/carriers`. The
+   carrier's `provenance` transitions from `"adoption"` to `"deployment"`,
+   enabling two-phase rotation (`POST /orgs/{org_id}/secrets/{secret_id}/rotate`).
+
+### Writer guarantees and constraints
+
+- **Existing file and existing string scalar only:** writing is permitted only
+  into an already-existing regular file and an already-existing string scalar
+  leaf. A missing file, missing key, missing or ambiguous (`>1` matches)
+  `[name=value]` selector, non-mapping sequence element, non-string leaf,
+  ambiguous YAML 1.1 boolean (`yes`/`no`/`on`/`off`), duplicate keys,
+  YAML anchors, aliases or merge keys, complex keys, limit violation
+  (`>1 MiB`, depth `>32`, nodes `>16,384`), symlink/hardlink/agent-writable
+  path, or invalid UTF-8 / NUL byte in the new value all fail closed before
+  any write occurs.
+- **JSON format preservation:** when the existing file is valid JSON
+  (`json.Valid`), the writer updates only the selected string leaf in place
+  using `json.RawMessage` and JSON string quoting (supporting both dotted paths
+  and `[name=value]` list selectors such as `agents[name=alpha].mesh_agent_key`).
+  The output remains valid JSON (`json.Valid == true`) and all sibling keys and
+  other list elements are preserved.
+- **YAML format preservation:** for YAML files, comments, key order and
+  neighboring fields are preserved; the new value bytes never pass through the
+  YAML AST encoder and intermediate buffers are wiped after writing.
+
+## One-person organization: the agent requests, the sponsor approves
+
+An organization with one human admin can use a separate agent as requester.
+The operator provisions it with the existing admin as sponsor and only the
+explicit `adopt_carrier` grant:
+
+```sh
+keep-server provision-agent --org <org-uuid> --sponsor <admin-user-uuid> \
+  --name adoption-requester --grant adopt_carrier \
+  --token-file /absolute/private/path/requester.token --ttl 24h
+```
+
+Use that agent's token for the adoption request. For a production secret it
+returns `202 approval_required`, with requester type `agent`. The sponsor uses
+their separate user credential to approve the frozen request through the
+existing approval flow. A request made with the sponsor's user credential
+cannot be approved by that same user (`ErrSelfApproval`). Agents cannot approve,
+and `provision-agent --grant approve` is refused.
+
+The sponsor must remain an active organization admin. An agent without
+`adopt_carrier`, or whose sponsor no longer has that role, receives `404`.
+To withdraw the explicit permission from an already issued token:
+
+```sh
+keep-server agent-grants --org <org-uuid> --agent <agent-uuid> --remove adopt_carrier
+```
+
+See [operator-managed agents](provision-agent.md) for token-file protections,
+the complete command reference and rollback behavior. Separate requester and
+approver identities do not prove human presence if an automated process also
+holds the user's credential; protect that credential and retain the required
+human approval gate.
 
 ## YAML semantics and limits
 
-`field` has 1–16 mapping-key segments, each `[A-Za-z0-9_-]+`, joined by dots,
-with at most 256 bytes. Selection is exact and case-sensitive. No array indexing,
-globs, escaped/literal-dot key selection or recursive search. The document must
-be one mapping-root YAML document and the selected leaf a string scalar. Block
+`field` has 1–16 segments joined by dots, with at most 256 bytes. A segment is
+a mapping key `[A-Za-z0-9_-]+`, optionally followed by one list selector
+`[name=value]`: `name` is `[A-Za-z0-9_-]+` and `value` is 1–64 bytes of
+`[A-Za-z0-9_.-]`. Selection is exact and case-sensitive. No numeric indexes,
+`*`, nested brackets, globs, escaped/literal-dot key selection or recursive
+search. The document must be one mapping-root YAML document and the selected
+leaf a string scalar. Block
 and quoted string decoding follows YAML semantics, including newline chomping;
 the fingerprint covers decoded bytes. Plain YAML 1.1 boolean spellings
 yes/no/y/n/on/off are refused; quote them when strings are intended.
+
+### List selector
+
+`agents[name=alpha].mesh_agent_key` reads `mesh_agent_key` of the one element of
+the `agents` sequence whose string member `name` is exactly `alpha`:
+
+```json
+{"agents":[{"name":"alpha","mesh_agent_key":"…"},{"name":"beta","mesh_agent_key":"…"}]}
+```
+
+The key before the selector must name a sequence, and every element of that
+sequence must be a mapping. An element without the `name` member is not a
+match. Exactly one match is read. No match is a missing field, like an absent
+key. More than one match, a sequence element that is not a mapping, a `name`
+member that is not a string scalar (a number, boolean, null, list, mapping or
+an unquoted yes/no/on/off), or a selector on anything but a sequence fails the
+whole read closed; there is no first-match or partial result. Unlike the
+manifest JSON locator used for Mesh agent key carriers, which skips non-object
+elements, this reader refuses such lists: a consumer may index them differently.
+
+Policy `targets.fields`, `adoption_targets.field`, adoption rules and discovery
+`names` compare the entire field, selector included, by exact string equality:
+a grant for `agents[name=alpha].mesh_agent_key` does not cover
+`agents[name=beta].mesh_agent_key`. The selector value is a name from the
+policy, not a secret; API, log and error output still carry only the policy
+field, never file contents such as other elements' names or values.
+
+### JSON carriers
+
+A JSON file is read by the same YAML reader: JSON is a subset of YAML 1.2, and
+every limit above applies. Two JSON forms are not accepted by the YAML decoder
+and fail closed: the escaped slash `\/` and a character outside the Basic
+Multilingual Plane written as a `\uXXXX\uXXXX` surrogate pair. Write `/` and
+such characters unescaped. Duplicate object keys, valid in some JSON readers,
+are refused.
 
 The same reader serves adopt, verify and discovery. It bounds the file to 1 MiB,
 the accepted tree to depth 32 and 16,384 nodes, and fields to 256 per read.
@@ -164,7 +294,8 @@ carrier, verify match/mismatch/match, discovery match, retry, stale current
 version and revoked trust, then drops the fixture database:
 
 ```sh
-go test -p 1 ./cmd/keep-server/app \
+KEEP_DATABASE_URL="postgres://keep:keep@localhost:5432/keep_test?sslmode=disable" \
+  go test -p 1 ./cmd/keep-server/app \
   -run '^TestAdoptDispatchRealCryptoAndCarrierAPI$' -count=1 -v
 ```
 
@@ -256,9 +387,60 @@ consumer health, independently of adoption. Negative probes use fresh request
 IDs and disposable files/runners only; verify no carrier was inserted. Change
 the disposable scalar to test nonmatch, then restore it for discovery.
 
-Rollback reinstalls the captured server and runner artifacts; do not down-migrate
-away accepted receipts or authorization metadata. Migration 00059 refuses such
-a destructive down migration. Before adoption state exists, downgrade only to
-version 54 so the existing Mesh approvals setting remains installed. Existing
-carrier files need no restoration after adoption because adoption never changes
-them.
+## Rollback
+
+Capture the server and runner artifacts and a database backup before upgrading.
+Reinstall captured artifacts only after checking that they support the database's
+current carrier and approval states. Do not down-migrate away accepted receipts
+or authorization metadata. Migration 00059 refuses such a destructive down
+migration. Before adoption state exists, downgrade only to version 54 so the
+existing Mesh approvals setting remains installed. Existing carrier files need
+no restoration after adoption because adoption never changes them.
+
+To stop managing an adopted carrier without losing its receipt, retire it
+(`keep carriers retire`, see carrier-discovery.md) instead of deleting the row:
+the adoption receipt, verify items and discovery history stay. Migration 00075
+(carrier retire) refuses to downgrade while any carrier is retired or a retire
+approval exists, including a decided approval. Without either state its
+downgrade keeps every carrier row; `TestRetireMigrationDowngradeKeepsCarriers`
+checks both refusals and the up→down→up round trip.
+
+A server built before migration 00075 is unsafe on schema 75: its carrier list
+does not filter retired rows, so verify and rotation can manage them again.
+Do not rely on a schema-version startup refusal: `SchemaStatus.Behind` in
+`internal/store/migrate.go` and the startup check in
+`cmd/keep-server/app/main.go` reject an older schema, not a newer one. The SQL
+downgrade guard cannot protect against starting an older binary directly.
+
+For a rollback across migration 00075:
+
+1. Stop the server, runners and any processes that submit or execute verify,
+   rotation or deployment work. Keep them stopped while checking compatibility.
+2. With the migration-75-capable binary, run `keep-server migrate status`.
+   The CLI exposes only `up` and `status`, not a downgrade command. If a schema
+   downgrade is needed, operator migration tooling must apply the embedded
+   migration 00075's Down transaction through `goose.Provider.Down`, as in
+   `TestRetireMigrationDowngradeKeepsCarriers`. Do this only when 75 is the
+   current version and the destination release supports the schema version
+   that remains after this Down step and all remaining adoption and approval
+   state. Migration numbers have gaps: that version is the last migration
+   before 00075 (00070 in the release just before it), not 74. Read it from the
+   highest-numbered file in the destination release's `internal/store/migrations/`;
+   do not take it from `migrate status` on schema 75, which reports the
+   database's version, not the binary's target. After the Down step, the
+   destination binary's `keep-server migrate status` must print
+   `schema up to date at version <that number>`.
+3. If downgrade reports `retired carriers and retire approvals must be retained`,
+   keep schema 75 and a server that supports retire. Leave processing stopped
+   until that server is available, then restart it or deploy a compatible fix.
+   Do not delete history, clear `retired_at`, reactivate carriers, disable the
+   guard or edit migration-version records to make downgrade succeed. A
+   pre-75 server is not a rollback option for this database.
+4. Before resuming work, use `GET .../carriers?include_retired=true` to check
+   retained retired rows, compare with the default list that hides them, and
+   verify that pending retire approvals and adoption receipts remain readable.
+   Only restart runners whose protocol is supported by that server.
+
+Re-adopting a retired place is a separate management decision, not a rollback
+step. It revives the carrier only with evidence created after `retired_at`;
+prod also needs a new approval decided after that time by another human admin.

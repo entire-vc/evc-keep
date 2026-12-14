@@ -20,14 +20,16 @@ import (
 	"github.com/google/uuid"
 )
 
-// The Keep screen inside Mesh's iframe. Mesh opens /mesh/ui/secrets?token=<JWT>
-// (docs/extensions/ui-iframe.md on the Mesh side); the token is exchanged for
-// a session without a second login. Pages carry only the closed field lists of
-// the threat model §4.3: names, versions, fingerprints, lengths, key level.
+// The Keep screen inside Mesh's iframe. The parent Mesh page posts a signed
+// context token via postMessage and Keep exchanges it via POST /mesh/ui/session
+// for an HttpOnly partitioned cookie; ?token= query authentication is disabled.
+// Pages carry only the closed field lists of the threat model §4.3: names,
+// versions, fingerprints, lengths, key level.
 
 const (
-	meshUICookie = "keep_mesh_ui"
-	meshUIPath   = "/mesh/ui"
+	meshUICookie      = "keep_mesh_ui"
+	meshUIPath        = "/mesh/ui"
+	meshUISecretsPath = meshUIPath + "/secrets"
 )
 
 // keyLevelOption is one choice of the Key level screen: a level, as the sealer
@@ -217,20 +219,78 @@ func (u *meshUI) sessionOf(r *http.Request) (s identity.Session, origins []strin
 	return s, frameOrigins(urls), true, nil
 }
 
-// signedOut answers a request without a valid session. The page can still be
-// framed by the Mesh that issued token, so that its script can ask Mesh for a
-// fresh context; without a token nothing may frame it.
-func (u *meshUI) signedOut(w http.ResponseWriter, r *http.Request, tok string) {
+// workspaceHint reads an unverified workspace identifier from ?workspace= or,
+// for backwards-compatible Mesh v1 iframe mounts (?token=<JWT>), from the
+// token's payload via PeekWorkspace. It is never trusted for authentication;
+// signedOut only uses it to select the installed Mesh origin for CSP
+// frame-ancestors so Mesh can post a signed context via postMessage.
+func workspaceHint(r *http.Request) (uuid.UUID, bool) {
+	if wsRaw := r.URL.Query().Get("workspace"); wsRaw != "" {
+		ws, err := uuid.Parse(wsRaw)
+		return ws, err == nil
+	}
+	if tok := r.URL.Query().Get("token"); tok != "" {
+		return meshext.PeekWorkspace(meshext.NewContextToken(tok))
+	}
+	return uuid.Nil, false
+}
+
+// signedOut answers a request without a valid session. When allowWorkspaceHint
+// is true and ?workspace=<uuid> (or the unverified workspace_id claim of ?token=)
+// names an installed workspace, that installed Mesh origin may frame the
+// signed-out screen so it can sign in via postMessage and POST /mesh/ui/session.
+// Query-parameter token authentication stays disabled.
+func (u *meshUI) signedOut(w http.ResponseWriter, r *http.Request, allowWorkspaceHint bool) {
 	var origins []string
-	if tok != "" {
-		if ws, ok := meshext.PeekWorkspace(meshext.NewContextToken(tok)); ok {
+	if allowWorkspaceHint && u.m != nil && u.m.deps.Repo != nil {
+		if ws, ok := workspaceHint(r); ok {
+			var refund func()
+			if u.m.preauth != nil {
+				var allowed bool
+				refund, allowed = u.m.preauthTake(w, r, reqid.FromContext(r.Context()))
+				if !allowed {
+					return
+				}
+			}
 			if _, meshURL, found, err := u.m.deps.Repo.Installation(r.Context(), ws); err == nil && found {
+				if refund != nil {
+					refund()
+				}
 				origins = frameOrigins([]string{meshURL})
 			}
 		}
 	}
 	meshUIHeaders(w, origins)
 	u.render(w, http.StatusUnauthorized, "signedout", uiBase{Origins: origins, NeedLogin: len(origins) > 0, Title: "Keep"})
+}
+
+func (u *meshUI) sessionWithLimit(w http.ResponseWriter, r *http.Request) (s identity.Session, origins []string, ok bool, handled bool) {
+	hasCookie := false
+	if ck, err := r.Cookie(meshUICookie); err == nil && ck.Value != "" {
+		hasCookie = true
+	}
+	var refund func()
+	if hasCookie && u.m != nil && u.m.preauth != nil {
+		var allowed bool
+		refund, allowed = u.m.preauthTake(w, r, reqid.FromContext(r.Context()))
+		if !allowed {
+			return identity.Session{}, nil, false, true
+		}
+	}
+	sessionsFn := u.sessions
+	if sessionsFn == nil {
+		sessionsFn = u.sessionOf
+	}
+	s, origins, ok, err := sessionsFn(r)
+	if err != nil {
+		meshUIHeaders(w, nil)
+		u.unavailable(w, http.StatusServiceUnavailable, nil)
+		return identity.Session{}, nil, false, true
+	}
+	if ok && refund != nil {
+		refund()
+	}
+	return s, origins, ok, false
 }
 
 func (u *meshUI) setCookie(w http.ResponseWriter, handle string) {
@@ -242,31 +302,24 @@ func (u *meshUI) setCookie(w http.ResponseWriter, handle string) {
 }
 
 func (u *meshUI) secrets(w http.ResponseWriter, r *http.Request) {
-	if tok := r.URL.Query().Get("token"); tok != "" {
-		// Exchange the one-minute token for a session and drop it from the URL.
-		handle, _, err := u.m.deps.Federation.SignIn(r.Context(), meshext.NewContextToken(tok))
-		switch {
-		case errors.Is(err, meshext.ErrInvalidContext):
-			u.signedOut(w, r, tok)
-			return
-		case err != nil:
-			meshUIHeaders(w, nil)
-			u.unavailable(w, http.StatusServiceUnavailable, nil)
-			return
-		}
-		u.setCookie(w, handle)
-		w.Header().Set("Cache-Control", "no-store")
-		http.Redirect(w, r, "/mesh/ui/secrets", http.StatusSeeOther)
-		return
-	}
-	s, origins, ok, err := u.sessions(r)
-	if err != nil {
-		meshUIHeaders(w, nil)
-		u.unavailable(w, http.StatusServiceUnavailable, nil)
+	s, origins, ok, handled := u.sessionWithLimit(w, r)
+	if handled {
 		return
 	}
 	if !ok {
-		u.signedOut(w, r, "")
+		u.signedOut(w, r, true)
+		return
+	}
+	if ws, hasHint := workspaceHint(r); hasHint && u.m != nil && u.m.deps.Repo != nil {
+		if orgID, _, found, err := u.m.deps.Repo.Installation(r.Context(), ws); err == nil && found && orgID != s.Principal.OrgID {
+			u.signedOut(w, r, true)
+			return
+		}
+	}
+	if r.URL.Query().Get("token") != "" {
+		// Already signed in: drop the one-minute token from the address without re-authenticating.
+		meshUIHeaders(w, origins)
+		http.Redirect(w, r, meshUISecretsPath, http.StatusSeeOther)
 		return
 	}
 	meshUIHeaders(w, origins)
@@ -281,6 +334,14 @@ func (u *meshUI) session(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusForbidden, apperr.ClassPermissionDenied, "request refused", requestID)
 		return
 	}
+	var refund func()
+	if u.m != nil && u.m.preauth != nil {
+		var ok bool
+		refund, ok = u.m.preauthTake(w, r, requestID)
+		if !ok {
+			return
+		}
+	}
 	tok, ok := readContextBody(w, r)
 	if !ok {
 		writeError(w, http.StatusBadRequest, apperr.ClassInvalidArgument, "invalid request body", requestID)
@@ -294,6 +355,9 @@ func (u *meshUI) session(w http.ResponseWriter, r *http.Request) {
 	case err != nil:
 		writeError(w, http.StatusServiceUnavailable, apperr.ClassNotReady, "service temporarily unavailable", requestID)
 		return
+	}
+	if refund != nil {
+		refund()
 	}
 	u.setCookie(w, handle)
 	w.Header().Set("Cache-Control", "no-store")
@@ -350,14 +414,12 @@ func (u *meshUI) settingsView(w http.ResponseWriter, r *http.Request, s identity
 }
 
 func (u *meshUI) settings(w http.ResponseWriter, r *http.Request) {
-	s, origins, ok, err := u.sessionOf(r)
-	if err != nil {
-		meshUIHeaders(w, nil)
-		u.unavailable(w, http.StatusServiceUnavailable, nil)
+	s, origins, ok, handled := u.sessionWithLimit(w, r)
+	if handled {
 		return
 	}
 	if !ok {
-		u.signedOut(w, r, "")
+		u.signedOut(w, r, false)
 		return
 	}
 	meshUIHeaders(w, origins)
@@ -372,14 +434,12 @@ func (u *meshUI) settings(w http.ResponseWriter, r *http.Request) {
 }
 
 func (u *meshUI) changeKeyLevel(w http.ResponseWriter, r *http.Request) {
-	s, origins, ok, err := u.sessionOf(r)
-	if err != nil {
-		meshUIHeaders(w, nil)
-		u.unavailable(w, http.StatusServiceUnavailable, nil)
+	s, origins, ok, handled := u.sessionWithLimit(w, r)
+	if handled {
 		return
 	}
 	if !ok {
-		u.signedOut(w, r, "")
+		u.signedOut(w, r, false)
 		return
 	}
 	meshUIHeaders(w, origins)
@@ -397,12 +457,26 @@ func (u *meshUI) changeKeyLevel(w http.ResponseWriter, r *http.Request) {
 		u.render(w, http.StatusForbidden, "settings", v)
 		return
 	}
+	if u.m != nil && u.m.ir != nil {
+		req2FA, err := u.m.ir.Require2FA(r.Context(), s.Principal.OrgID)
+		if err != nil {
+			v.Error, v.Toast, v.ToastLvl = "Key level policy could not be verified.", "Unavailable", "error"
+			u.render(w, http.StatusServiceUnavailable, "settings", v)
+			return
+		}
+		if req2FA && s.AAL != identity.AAL2 {
+			v.Error, v.Toast, v.ToastLvl = "Two-factor authentication (AAL2) is required to change the key level.", "Two-factor required", "error"
+			u.render(w, http.StatusForbidden, "settings", v)
+			return
+		}
+	}
 	ch, can := u.m.deps.KeyLevels.(KeyLevelChanger)
 	if !can {
 		v.Error = "Changing the key level is not available on this server."
 		u.render(w, http.StatusNotImplemented, "settings", v)
 		return
 	}
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(60 * time.Second))
 	res, err := ch.Change(r.Context(), s.Principal.OrgID, s.Principal.ID, r.PostForm.Get("level"), r.PostForm.Get("confirm_weakening") == "yes")
 	switch {
 	case errors.Is(err, ErrKeyLevelWeakening):

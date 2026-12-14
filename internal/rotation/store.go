@@ -25,6 +25,7 @@ type runRow struct {
 	Class          Class
 	IncidentOpened bool
 	NewLength      int
+	LeaseUntil     *time.Time // nil when there is no owner or no expiration
 }
 
 // owesIncident is a run that failed and whose incident is not recorded yet: the
@@ -135,13 +136,6 @@ func (s *store) holds(ctx context.Context, id uuid.UUID, l *lease, now time.Time
 	return ok, err
 }
 
-// leased reports whether some owner holds a live lease on run id at now.
-func (s *store) leased(ctx context.Context, id uuid.UUID, now time.Time) (bool, error) {
-	var ok bool
-	err := s.pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM rotation_runs WHERE id=$1 AND lease_owner<>'' AND lease_until >= $2)`, id, now).Scan(&ok)
-	return ok, err
-}
-
 func (s *store) release(ctx context.Context, id uuid.UUID, l *lease) error {
 	_, err := s.pool.Exec(ctx, `UPDATE rotation_runs SET lease_owner='', lease_until=NULL WHERE id=$1 AND lease_owner=$2 AND lease_epoch=$3`, id, l.owner, l.epoch)
 	return err
@@ -150,8 +144,9 @@ func (s *store) release(ctx context.Context, id uuid.UUID, l *lease) error {
 func (s *store) load(ctx context.Context, id uuid.UUID) (runRow, error) {
 	var r runRow
 	var st, cl string
-	err := s.pool.QueryRow(ctx, `SELECT id, org_id, secret_id, state, old_version, new_version, expected_fp, error_class, incident_opened, new_length
-		FROM rotation_runs WHERE id=$1`, id).Scan(&r.ID, &r.Ref.OrgID, &r.Ref.SecretID, &st, &r.OldVersion, &r.NewVersion, &r.ExpectedFP, &cl, &r.IncidentOpened, &r.NewLength)
+	err := s.pool.QueryRow(ctx, `SELECT id, org_id, secret_id, state, old_version, new_version, expected_fp, error_class, incident_opened, new_length,
+		CASE WHEN lease_owner <> '' THEN lease_until END
+		FROM rotation_runs WHERE id=$1`, id).Scan(&r.ID, &r.Ref.OrgID, &r.Ref.SecretID, &st, &r.OldVersion, &r.NewVersion, &r.ExpectedFP, &cl, &r.IncidentOpened, &r.NewLength, &r.LeaseUntil)
 	r.State, r.Class = State(st), Class(cl)
 	return r, err
 }

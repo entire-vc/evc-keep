@@ -330,6 +330,11 @@ func (r *Runner) execute(ctx context.Context, j runnerproto.Job) runnerproto.Res
 	}
 	defer v.Wipe()
 	defer key.Wipe()
+	if j.Exec.HasVersionPair() {
+		// Opening the pair verified each ordered member against the signed
+		// fingerprint. The result uses the expected version as its receipt.
+		return r.runExec(ctx, j, plan, v, j.ExpectedFingerprint)
+	}
 	got, err := fingerprint.Compute(key, v)
 	if err != nil || got != j.ExpectedFingerprint {
 		return fail(runnerproto.ErrClassFingerprintMismatch)
@@ -342,7 +347,26 @@ func (r *Runner) execute(ctx context.Context, j runnerproto.Job) runnerproto.Res
 	if deps.Log == nil {
 		deps.Log = r.Log
 	}
+	if opts := deployWriteOptions(r.Policy, deps.Log); len(opts) > 0 {
+		merged := make([]targets.Option, 0, len(opts)+len(deps.WriteOptions))
+		merged = append(merged, opts...)
+		merged = append(merged, deps.WriteOptions...)
+		deps.WriteOptions = merged
+	}
 	return deploy.Apply(ctx, j, r.Policy, v, deps)
+}
+
+func deployWriteOptions(p runnerproto.HostPolicy, log *slog.Logger) []targets.Option {
+	if !p.SystemdCredPlaintextFallback {
+		return nil
+	}
+	return []targets.Option{targets.WithSystemdCredPlaintextFallback(func(string) {
+		if log != nil {
+			log.Warn("systemd credential target written via plaintext fallback",
+				"kind", string(runnerproto.TargetSystemdCredential),
+				"outcome", "plaintext_fallback")
+		}
+	})}
 }
 
 // verify answers a verify or adoption job: does the carrier hold the expected

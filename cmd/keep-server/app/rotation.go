@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net/url"
 	"time"
 
 	"github.com/entire-vc/evc-keep/internal/api"
@@ -13,8 +14,10 @@ import (
 	"github.com/entire-vc/evc-keep/internal/builtin"
 	"github.com/entire-vc/evc-keep/internal/carriers"
 	"github.com/entire-vc/evc-keep/internal/catalog"
+	"github.com/entire-vc/evc-keep/internal/config"
 	"github.com/entire-vc/evc-keep/internal/deployment"
 	"github.com/entire-vc/evc-keep/internal/intake"
+	"github.com/entire-vc/evc-keep/internal/notify"
 	"github.com/entire-vc/evc-keep/internal/rotation"
 	"github.com/entire-vc/evc-keep/internal/rotation/rotwire"
 	"github.com/entire-vc/evc-keep/internal/tenancy"
@@ -361,7 +364,11 @@ func newRotationsFrom(entropy io.Reader, source RotatorSource, pool *pgxpool.Poo
 	if pool == nil || local == nil || deployments == nil || car == nil {
 		return nil
 	}
-	parts := &rotationParts{pool: pool, local: local, cat: catalog.New(pool), ledger: rotation.NewLedger(pool), incident: rotwire.Incident{Log: logger}, entropy: entropy, source: source}
+	journal := audit.NewJournal(pool).WithLogger(logger)
+	incident := newIncidentNotifier(logger)
+	incident.Repo = rotation.NewIncidentRepo(pool, journal)
+	incident.Channels = local.AlertChannels()
+	parts := &rotationParts{pool: pool, local: local, cat: catalog.New(pool), ledger: rotation.NewLedger(pool), incident: incident, entropy: entropy, source: source}
 	runner := &rotwire.Deployer{Pool: pool, Carriers: car, Deployments: deployments}
 	svc := rotation.NewService(rotation.New(pool, rotation.Deps{
 		Versions: rotationVersions{parts},
@@ -371,7 +378,32 @@ func newRotationsFrom(entropy io.Reader, source RotatorSource, pool *pgxpool.Poo
 		Revoker:  rotationRevoker{parts},
 		Incident: parts.incident,
 	}))
-	return svc.WithJournal(audit.NewJournal(pool).WithLogger(logger))
+	return svc.WithJournal(journal)
+}
+
+func newIncidentNotifier(logger *slog.Logger) rotwire.Incident {
+	inc := rotwire.Incident{Log: logger}
+	cfg, err := config.IncidentFromEnv()
+	if err != nil {
+		if logger != nil {
+			logger.Error("rotation incident configuration invalid; external sinks disabled", "error_class", "incident_config_invalid")
+		}
+		return inc
+	}
+	if cfg.WebhookURL != "" {
+		wh, werr := rotwire.NewWebhookIncidentSink(cfg.WebhookURL, cfg.WebhookToken, nil)
+		if werr != nil {
+			if logger != nil {
+				logger.Error("rotation incident webhook invalid; webhook disabled", "error_class", "incident_config_invalid")
+			}
+		} else {
+			inc.Sinks = append(inc.Sinks, wh)
+		}
+	}
+	if tg := notify.NewTelegram(notify.Config{Token: cfg.TelegramToken, ChatID: cfg.TelegramChatID}); tg != nil {
+		inc.Sinks = append(inc.Sinks, rotwire.TelegramIncidentSink{Telegram: tg})
+	}
+	return inc
 }
 
 // rotationResumeSweep returns the sweeper that takes back every run nothing
@@ -676,4 +708,43 @@ func checkRotatorSettings(opts Options, lookup func(string) (string, bool)) erro
 		}
 	}
 	return nil
+}
+
+// errRotatorOrigin refuses the sealed mode of the rotators when the address
+// the sealed service token would be sent to is not the Mesh it belongs to.
+var errRotatorOrigin = errors.New("agent key rotation with the sealed service token (KEEP_MESH_ROTATE_URL and KEEP_MESH_ROTATE_BINDINGS without KEEP_MESH_ROTATE_TOKEN_FILE) needs KEEP_MESH_SELF_ROTATE_URL, and KEEP_MESH_ROTATE_URL must have its origin")
+
+// checkRotatorOrigin binds the recipient of the sealed service token. In the
+// rotators' sealed mode (URL and bindings, no token file) the core hands the
+// plugin the service account's own token, so KEEP_MESH_ROTATE_URL must have
+// the origin (scheme, host, port) of KEEP_MESH_SELF_ROTATE_URL, in seal-only
+// as well as with self-rotation on; a missing self-rotation URL refuses too.
+// It runs before opts.Rotators, so the plugin cannot skip it. The token-file
+// mode is not touched: the operator's file is not the sealed token. Names only.
+func checkRotatorOrigin(opts Options, selfRotateURL string, lookup func(string) (string, bool)) error {
+	if opts.Rotators == nil {
+		return nil
+	}
+	get := func(name string) string { v, _ := lookup(name); return v }
+	rotateURL := get("KEEP_MESH_ROTATE_URL")
+	if rotateURL == "" || get("KEEP_MESH_ROTATE_BINDINGS") == "" || get("KEEP_MESH_ROTATE_TOKEN_FILE") != "" {
+		return nil
+	}
+	if !sameOrigin(selfRotateURL, rotateURL) { // an empty URL has no origin
+		return errRotatorOrigin
+	}
+	// sameOrigin already refuses non-ASCII hosts and IPv6 zones (they fold
+	// alike but dial apart), yet it compares the URL Host, port included, so
+	// "https://:443" passes it with no host name to dial. Equal origins have
+	// equal host names, so one side is enough.
+	if !hasHostname(rotateURL) {
+		return errRotatorOrigin
+	}
+	return nil
+}
+
+// hasHostname reports whether u parses and names a host, not just a port.
+func hasHostname(u string) bool {
+	p, err := url.Parse(u)
+	return err == nil && p.Hostname() != ""
 }

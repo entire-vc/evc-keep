@@ -172,9 +172,13 @@ mutate secret-min-low      $A 'meshMinSecret   = 16' 'meshMinSecret   = 6' TestM
 mutate secret-max-off      $A 'len(req.EventsEndpointSecret) > meshMaxSecret' 'false' TestMeshInstallAuthorizationAndOwnership
 mutate token-max-off       $A 'len(req.ExtensionToken) > meshMaxTokenLen' 'false' TestMeshInstallAuthorizationAndOwnership
 mutate body-limit-off      $A '	r.Body = http.MaxBytesReader(w, r.Body, meshBodyLimit)' '	_ = meshBodyLimit' TestMeshInstallAuthorizationAndOwnership
-mutate url-query-ok        internal/meshext/repo.go ' || u.RawQuery != ""' '' TestMeshInstallAuthorizationAndOwnership
-mutate url-fragment-ok     internal/meshext/repo.go ' || u.Fragment != ""' '' TestMeshInstallAuthorizationAndOwnership
-mutate url-len-off         internal/meshext/repo.go 'if len(s) > 512 {' 'if false {' TestMeshInstallAuthorizationAndOwnership
+# A query or fragment is refused twice: the raw '?'/'#' check before parsing
+# (see url-bare-query-ok) and the parsed RawQuery/Fragment after it. The raw
+# check alone refuses every such URL, so each mutant switches its property off
+# in both layers and leaves the other character refused.
+mutate url-query-ok        internal/meshext/repo.go ' || u.RawQuery != ""' '' TestMeshInstallAuthorizationAndOwnership internal/meshext/repo.go 'strings.ContainsAny(s, "?#")' 'strings.ContainsAny(s, "#")'
+mutate url-fragment-ok     internal/meshext/repo.go ' || u.Fragment != ""' '' TestMeshInstallAuthorizationAndOwnership internal/meshext/repo.go 'strings.ContainsAny(s, "?#")' 'strings.ContainsAny(s, "?")'
+mutate url-len-off         internal/meshext/repo.go 'len(s) > 512 ||' 'false ||' TestMeshInstallAuthorizationAndOwnership
 pkg=./internal/api
 mutate hs-stored-digest-unchecked internal/api/mesh_handshake.go '	if !meshSHA256Valid(want) {' '	if false {' TestMeshSecretMatchTakesOnlyAFullDigest
 mutate cred-format-open    internal/api/mesh.go 'func (c meshCred) Format(f fmt.State, _ rune) { _, _ = io.WriteString(f, meshCredMask) }' 'func (c meshCred) Format(f fmt.State, _ rune) { _, _ = io.WriteString(f, string(c)) }' TestMeshInstallRequestNeverPrintsCredentials
@@ -216,9 +220,9 @@ mutate leak-event-body-log $A '	ev, err := meshext.ParseEvent(body, ws, m.now(),
 mutate manifest-event-drift mesh-extension.json '"task.gate.decided"]' '"task.gate.decided", "extra.event"]' TestMeshManifestMatchesServer
 # Rotation rights sit only in the keep-rotator manifest (RT); keep holds none.
 RT=mesh-extension.keep-rotator.json
-mutate keep-gets-rotate     mesh-extension.json '"agent_keys:read", ' '"agent_keys:read", "agent_key:rotate", ' TestMeshManifestsSplitRotationRights
-mutate keep-gets-self-rotate mesh-extension.json '"agent_keys:read", ' '"agent_keys:read", "ext_token:self_rotate", ' TestMeshManifestsSplitRotationRights
-mutate keep-gets-keys-write mesh-extension.json '"agent_keys:read", ' '"agent_keys:read", "agent_keys:write", ' TestMeshManifestsSplitRotationRights
+mutate keep-gets-rotate     mesh-extension.json '"agents:read", ' '"agents:read", "agent_key:rotate", ' TestMeshManifestsSplitRotationRights
+mutate keep-gets-self-rotate mesh-extension.json '"agents:read", ' '"agents:read", "ext_token:self_rotate", ' TestMeshManifestsSplitRotationRights
+mutate keep-gets-keys-write mesh-extension.json '"agents:read", ' '"agents:read", "agent_keys:write", ' TestMeshManifestsSplitRotationRights
 mutate rotator-read-dropped $RT '"agent_keys:read", ' '' TestMeshRotatorManifestIsNarrow
 mutate rotator-rotate-dropped $RT '"agent_key:rotate", ' '' TestMeshManifestsSplitRotationRights
 mutate rotator-self-rotate-dropped $RT ', "ext_token:self_rotate"' '' TestMeshManifestsSplitRotationRights
@@ -230,14 +234,24 @@ mutate rotator-token-path   $RT '"events_path": "/mesh/events"' '"events_path": 
 mutate rotator-schema-unchecked cmd/keep-server/app/mesh_manifest_test.go 'var meshManifestPaths = []string{keepManifestPath, rotatorManifestPath}' 'var meshManifestPaths = []string{keepManifestPath}' TestMeshManifestsSplitRotationRights
 mutate rotator-api-capability-unknown $RT '"agent_keys:read"' '"agent_keys:bogus"' TestMeshManifestValidAgainstMeshSchema
 mutate manifest-description-dropped mesh-extension.json '"description": "Store and distribute secrets to people and agents; values never enter model context.",' '' TestMeshManifestValidAgainstMeshSchema
-mutate manifest-api-capability-unknown mesh-extension.json '"agent_keys:read"' '"agent_keys:bogus"' TestMeshManifestValidAgainstMeshSchema
+mutate manifest-api-capability-unknown mesh-extension.json '"agents:read"' '"agents:bogus"' TestMeshManifestValidAgainstMeshSchema
+mutate manifest-agent-keys-read mesh-extension.json '"tasks:write"]' '"tasks:write", "agent_keys:read"]' TestMeshManifestDeclaresOnlyUsedRights
 mutate manifest-comments-write mesh-extension.json '"tasks:write"]' '"tasks:write", "comments:write"]' TestMeshManifestDeclaresOnlyUsedRights
 mutate manifest-secrets-write mesh-extension.json '"tasks:write"]' '"tasks:write", "secrets:write"]' TestMeshManifestDeclaresOnlyUsedRights
 mutate manifest-any-extra-right mesh-extension.json '"tasks:write"]' '"tasks:write", "docs:read"]' TestMeshManifestDeclaresOnlyUsedRights
 mutate manifest-used-right-dropped mesh-extension.json ', "tasks:write"]' ']' TestMeshManifestDeclaresOnlyUsedRights
 mutate manifest-exact-check-off cmd/keep-server/app/mesh_manifest_test.go 'if !slices.Equal(api, keepAPIRights) {' 'if false {' TestMeshManifestDeclaresOnlyUsedRights mesh-extension.json '"tasks:write"]' '"tasks:write", "docs:read"]'
 mutate manifest-member-check-off cmd/keep-server/app/mesh_manifest_test.go 'if !slices.Contains(keepAPIRights, r) {' 'if false {' TestMeshManifestDeclaresOnlyUsedRights mesh-extension.json '"tasks:write"]' '"tasks:write", "docs:read"]'
-mutate manifest-allowlist-widened cmd/keep-server/app/mesh_manifest_test.go '"agent_keys:read", "agents:read", "members:read"' '"agent_keys:read", "agents:read", "comments:write", "members:read"' TestMeshManifestDeclaresOnlyUsedRights mesh-extension.json '"tasks:write"]' '"tasks:write", "comments:write"]'
+mutate manifest-allowlist-widened cmd/keep-server/app/mesh_manifest_test.go '"agents:read", "members:read", "projects:read"' '"agents:read", "comments:write", "members:read", "projects:read"' TestMeshManifestDeclaresOnlyUsedRights mesh-extension.json '"tasks:write"]' '"tasks:write", "comments:write"]'
+mutate manifest-ui-workspace-settings mesh-extension.json '"ui": ["sidebar.item"]' '"ui": ["sidebar.item", "workspace.settings"]' TestMeshManifestDeclaresOnlyUsedRights
+mutate manifest-ui-any-extra mesh-extension.json '"ui": ["sidebar.item"]' '"ui": ["sidebar.item", "task.panel"]' TestMeshManifestDeclaresOnlyUsedRights
+mutate manifest-ui-exact-check-off cmd/keep-server/app/mesh_manifest_test.go 'if !slices.Equal(ui, keepUISlots) {' 'if false {' TestMeshManifestDeclaresOnlyUsedRights mesh-extension.json '"ui": ["sidebar.item"]' '"ui": ["sidebar.item", "task.panel"]'
+mutate manifest-ui-member-check-off cmd/keep-server/app/mesh_manifest_test.go 'if !slices.Contains(keepUISlots, s) {' 'if false {' TestMeshManifestDeclaresOnlyUsedRights mesh-extension.json '"ui": ["sidebar.item"]' '"ui": ["sidebar.item", "task.panel"]'
+mutate manifest-ui-allowlist-widened cmd/keep-server/app/mesh_manifest_test.go 'var keepUISlots = []string{"sidebar.item"}' 'var keepUISlots = []string{"sidebar.item", "workspace.settings"}' TestMeshManifestDeclaresOnlyUsedRights mesh-extension.json '"ui": ["sidebar.item"]' '"ui": ["sidebar.item", "workspace.settings"]'
+mutate manifest-readme-retired-row README.md '| `tasks:write` |' '| `agent_keys:read` | retired | no |
+| `tasks:write` |' TestReadmeDescribesEveryManifestPermission
+mutate manifest-readme-retired-ui-row README.md '| `sidebar.item` |' '| `workspace.settings` | retired | no |
+| `sidebar.item` |' TestReadmeDescribesEveryManifestPermission
 mutate manifest-sidebar-title mesh-extension.json '"title": "Keep"' '"title": "Secrets"' TestMeshManifestMatchesServer
 mutate manifest-sidebar-path mesh-extension.json '"path": "/mesh/ui/secrets"' '"path": "/mesh/ui/keep"' TestMeshManifestMatchesServer
 mutate manifest-project-level mesh-extension.json '"project": false' '"project": true' TestMeshManifestMatchesServer
@@ -283,6 +297,9 @@ mutate fed-jwks-alg-off    $V '(k.Alg != "" && k.Alg != "ES256")' 'false'       
 mutate fed-jwks-crv-off    $V 'k.Crv != "P-256" ||' 'false ||'                                                          $V3
 mutate fed-jwks-use-off    $V '(k.Use != "" && k.Use != "sig")' 'false'                                                 $V3
 mutate fed-jwks-size-off   $V 'len(body) > jwksMaxBody' 'false'                                                         $V3
+# A bare trailing '?' or '#' parses to an empty query or fragment; the address
+# would otherwise reach SubjectRef, which refuses it.
+mutate url-bare-query-ok   internal/meshext/repo.go ' || strings.ContainsAny(s, "?#")' '' TestValidMeshURLRefusesEmptyQueryAndFragment
 mutate fed-jwks-dup-kid    $V 'if _, dup := set.keys[k.Kid]; dup {' 'if false {'                                       $V3
 V4=TestVerifyCacheTTLRetiresKeysAndStaleSetHasACeiling
 mutate fed-ttl-off         $V 'now.Sub(st.set.fetchedAt) < jwksTTL' 'true'                                              $V4
@@ -416,6 +433,9 @@ mutate secret-audit-registry-short internal/store/migrations/00036_mesh_secret_a
 mutate secret-audit-down-valid     internal/store/migrations/00036_mesh_secret_audit.sql "'secret.rotate')) NOT VALID;" "'secret.rotate'));" TestMeshSecretAuditMigration_DowngradeShown
 mutate nonce-down-keeps-table      internal/store/migrations/00037_mesh_secret_nonces.sql 'DROP TABLE mesh_secret_nonces;' 'SELECT 1;' TestMeshSecretNoncesMigration_DowngradeShown
 mutate nonce-shape-check-off       internal/store/migrations/00037_mesh_secret_nonces.sql "CHECK (nonce ~ '^[A-Za-z0-9_-]{16,64}\$')" "CHECK (true)" TestMeshSecretNoncesMigration_DowngradeShown
+# The console TOTP downgrade crypto-erases every sealed seed before it drops
+# the table that names them.
+mutate totp-down-keeps-seeds       internal/store/migrations/00070_console_totp.sql "UPDATE keep_envelope SET wrapped_dek = NULL, kek_id = NULL, status = 'erased'" "UPDATE keep_envelope SET status = status" TestConsoleTOTPMigration_DowngradeShown
 # Authenticated smoke over real TLS (TestMeshExtensionSmoke): the secrets API guards.
 pkg=./cmd/keep-server/app
 smoke=TestMeshExtensionSmoke

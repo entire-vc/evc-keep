@@ -2,6 +2,7 @@ package catalog
 
 import (
 	"context"
+	"strings"
 
 	"github.com/entire-vc/evc-keep/internal/identity"
 	"github.com/entire-vc/evc-keep/internal/tenancy"
@@ -59,6 +60,9 @@ func ResolveAuthorized(ctx context.Context, tr *tenancy.Repo, ir *identity.Repo,
 	ref, err := tr.Resolve(ctx, tc, name)
 	if err != nil {
 		return tenancy.SecretRef{}, err
+	}
+	if !profileScopeAllowed(ctx, ref.Scope) {
+		return tenancy.SecretRef{}, tenancy.NotFoundError(name, tenancy.CheckedLevels(tc))
 	}
 
 	perms, err := principalPermissions(ctx, ir, tc, ref.Scope)
@@ -119,6 +123,9 @@ func principalCanReachContext(ctx context.Context, ir *identity.Repo, tc tenancy
 // a scope naming someone else's personal level gets back no rights at all,
 // the same nil principalPermissions returns for PrincipalService.
 func PermissionsAt(ctx context.Context, ir *identity.Repo, tc tenancy.Context, scope tenancy.Scope) (map[identity.Permission]bool, error) {
+	if !profileScopeAllowed(ctx, scope) {
+		return nil, nil
+	}
 	if scope.Level == tenancy.LevelUser && scope.ID != effectiveUserID(tc.Principal) {
 		return nil, nil
 	}
@@ -188,4 +195,102 @@ func principalPermissions(ctx context.Context, ir *identity.Repo, tc tenancy.Con
 		// question, not a silent default here.
 		return nil, nil
 	}
+}
+
+// Ancestor membership is checked normally; the resolved resource must remain
+// within the profile token's confirmed scope. Legacy credentials are unchanged.
+func profileScopeAllowed(ctx context.Context, scope tenancy.Scope) bool {
+	p, ok := identity.FromContext(ctx)
+	return !ok || p.IntegrationProfile == "" || p.Scope == scope.String()
+}
+
+func parseTokenScope(s string) (tenancy.Scope, bool) {
+	level, rawID, ok := strings.Cut(s, ":")
+	if !ok {
+		return tenancy.Scope{}, false
+	}
+	lv := tenancy.Level(level)
+	if !lv.Valid() {
+		return tenancy.Scope{}, false
+	}
+	id, err := uuid.Parse(rawID)
+	if err != nil || id == uuid.Nil {
+		return tenancy.Scope{}, false
+	}
+	return tenancy.Scope{Level: lv, ID: id}, true
+}
+
+func scopeInOrg(ctx context.Context, ir *identity.Repo, orgID uuid.UUID, s tenancy.Scope) (bool, error) {
+	if s.Level == tenancy.LevelOrg {
+		return s.ID == orgID, nil
+	}
+	if ir == nil {
+		return false, nil
+	}
+	return ir.ScopeInOrg(ctx, orgID, string(s.Level), s.ID)
+}
+
+// ScopeContains reports whether a credential pinned to tokenScope (empty means
+// unscoped) authorizes access to target within orgID.
+func ScopeContains(ctx context.Context, ir *identity.Repo, orgID uuid.UUID, tokenScope string, target tenancy.Scope) (bool, error) {
+	if orgID == uuid.Nil || !target.Level.Valid() || target.ID == uuid.Nil {
+		return false, nil
+	}
+	if tokenScope == "" {
+		return true, nil
+	}
+	tok, ok := parseTokenScope(tokenScope)
+	if !ok {
+		return false, nil
+	}
+	switch tok.Level {
+	case tenancy.LevelOrg:
+		if tok.ID != orgID {
+			return false, nil
+		}
+		return scopeInOrg(ctx, ir, orgID, target)
+	case tenancy.LevelWorkspace:
+		if ok, err := scopeInOrg(ctx, ir, orgID, tok); err != nil || !ok {
+			return false, err
+		}
+		if target.Level == tenancy.LevelWorkspace {
+			return target.ID == tok.ID, nil
+		}
+		if target.Level == tenancy.LevelProject {
+			if ir == nil {
+				return false, nil
+			}
+			return ir.ProjectInWorkspace(ctx, orgID, tok.ID, target.ID)
+		}
+		return false, nil
+	case tenancy.LevelProject, tenancy.LevelUser:
+		if tok.Level != target.Level || tok.ID != target.ID {
+			return false, nil
+		}
+		return scopeInOrg(ctx, ir, orgID, tok)
+	default:
+		return false, nil
+	}
+}
+
+// MetaAuthorized fetches secret id in org and requires both tokenScope
+// containment and perm at the secret's own scope, answering NotFoundByID on any
+// denial.
+func MetaAuthorized(ctx context.Context, cat *Catalog, ir *identity.Repo, tc tenancy.Context, tokenScope string, id uuid.UUID, perm identity.Permission) (tenancy.SecretRef, error) {
+	found, err := cat.MetaInOrg(ctx, tc.Org, id)
+	if err != nil {
+		return tenancy.SecretRef{}, err
+	}
+	scoped, err := ScopeContains(ctx, ir, tc.Org, tokenScope, found.Scope)
+	if err != nil {
+		return tenancy.SecretRef{}, err
+	}
+	perms, err := PermissionsAt(ctx, ir, tc, found.Scope)
+	if err != nil {
+		return tenancy.SecretRef{}, err
+	}
+	if !scoped || !perms[perm] {
+		return tenancy.SecretRef{}, notFoundByID(id)
+	}
+	return found, nil
 }

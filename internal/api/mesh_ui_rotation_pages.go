@@ -241,7 +241,7 @@ func (p *meshUIRotationPages) open(w http.ResponseWriter, r *http.Request) (iden
 		return s, nil, tenancy.SecretRef{}, false
 	}
 	if !ok {
-		p.signedOut(w, r, "")
+		p.signedOut(w, r, false)
 		return s, nil, tenancy.SecretRef{}, false
 	}
 	meshUIHeaders(w, origins)

@@ -183,8 +183,11 @@ func nextDiscoverPage(first, page discoverResult, offset int) error {
 
 // runCarriers dispatches "keep carriers <sub>"; only "discover" exists.
 func runCarriers(args []string, stdout, stderr io.Writer, getenv func(string) string) int {
+	if len(args) > 0 && args[0] == "retire" {
+		return runCarriersRetire(args[1:], stdout, stderr, getenv)
+	}
 	if len(args) == 0 || args[0] != "discover" {
-		_, _ = fmt.Fprintln(stderr, `keep carriers: only "discover" is supported`)
+		_, _ = fmt.Fprintln(stderr, `keep carriers: only "discover" and "retire" are supported`)
 		return 2
 	}
 	fs := flag.NewFlagSet("carriers discover", flag.ContinueOnError)

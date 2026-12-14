@@ -81,7 +81,7 @@ func TestMeshGateOffKeepsTheCoreWithoutMesh(t *testing.T) {
 	pool := testPool(t)
 	var calls int
 	dep := deployment.NewRepo(pool, audit.NewJournal(pool))
-	gates, err := wireMeshGate(context.Background(), gateConfig(false), cardsOpt(&recCards{}, &calls), pool, nil, dep, nil, obs.New(&syncBuf{}))
+	gates, err := wireMeshGate(context.Background(), gateConfig(false), cardsOpt(&recCards{}, &calls), pool, nil, dep, nil, nil, obs.New(&syncBuf{}))
 	if err != nil || gates == nil {
 		t.Fatalf("wire = %v, %v", gates, err)
 	}
@@ -97,7 +97,7 @@ func TestMeshGateOffKeepsTheCoreWithoutMesh(t *testing.T) {
 	// And with the extension routes off there is no service at all.
 	cfg := gateConfig(false)
 	cfg.MeshExtension = false
-	if g, err := wireMeshGate(context.Background(), cfg, Options{}, pool, nil, dep, nil, nil); g != nil || err != nil {
+	if g, err := wireMeshGate(context.Background(), cfg, Options{}, pool, nil, dep, nil, nil, nil); g != nil || err != nil {
 		t.Fatalf("extension off: %v, %v", g, err)
 	}
 }
@@ -112,7 +112,7 @@ func TestMeshGateConfiguredWithoutPluginOrWithRefusalStopsStart(t *testing.T) {
 		return nil, errors.New("bad " + c.Value(1))
 	}}
 	for name, opts := range map[string]Options{"no plugin": {}, "plugin refuses": refusing, "plugin returns nothing": {Cards: func(config.MeshGate, GateTokenSource, *slog.Logger) (gatecard.Cards, error) { return nil, nil }}} {
-		gates, err := wireMeshGate(context.Background(), gateConfig(true), opts, pool, nil, dep, nil, nil)
+		gates, err := wireMeshGate(context.Background(), gateConfig(true), opts, pool, nil, dep, nil, nil, nil)
 		if err == nil || gates != nil {
 			t.Fatalf("%s: started (%v, %v)", name, gates, err)
 		}
@@ -170,7 +170,7 @@ func TestMeshGateSweepTimerCancelsTheCardOfALapsedRequest(t *testing.T) {
 	defer cancel()
 	opts := cardsOpt(cards, &calls)
 	opts.SweepEvery = 20 * time.Millisecond
-	if _, err := wireMeshGate(ctx, gateConfig(true), opts, r.f.pool, nil, deployment.NewRepo(r.f.pool, audit.NewJournal(r.f.pool)), nil, obs.New(&syncBuf{})); err != nil {
+	if _, err := wireMeshGate(ctx, gateConfig(true), opts, r.f.pool, nil, deployment.NewRepo(r.f.pool, audit.NewJournal(r.f.pool)), nil, nil, obs.New(&syncBuf{})); err != nil {
 		t.Fatal(err)
 	}
 	if _, c := cards.snapshot(); c != 0 {
@@ -198,7 +198,7 @@ func TestMeshGateSweepTimerSurvivesMeshErrorsAndStopsWithContext(t *testing.T) {
 	opts := cardsOpt(cards, &calls)
 	opts.SweepEvery = 20 * time.Millisecond
 	var logs syncBuf
-	if _, err := wireMeshGate(ctx, gateConfig(true), opts, r.f.pool, nil, deployment.NewRepo(r.f.pool, audit.NewJournal(r.f.pool)), nil, obs.New(&logs)); err != nil {
+	if _, err := wireMeshGate(ctx, gateConfig(true), opts, r.f.pool, nil, deployment.NewRepo(r.f.pool, audit.NewJournal(r.f.pool)), nil, nil, obs.New(&logs)); err != nil {
 		t.Fatal(err)
 	}
 	lapse(t, r)
@@ -287,7 +287,7 @@ func TestMeshGateWiringReachesDeploymentsAndRotations(t *testing.T) {
 	defer cancel()
 	opts := cardsOpt(cards, &calls)
 	opts.SweepEvery = time.Hour
-	if _, err := wireMeshGate(ctx, gateConfig(true), opts, pool, nil, dep, r.svc, obs.New(&syncBuf{})); err != nil {
+	if _, err := wireMeshGate(ctx, gateConfig(true), opts, pool, nil, dep, r.svc, nil, obs.New(&syncBuf{})); err != nil {
 		t.Fatal(err)
 	}
 	if !dep.Confirms() {
@@ -387,7 +387,7 @@ func TestMeshGateRefusesARotationServiceItCannotWire(t *testing.T) {
 	pool := testPool(t)
 	var calls int
 	_, err := wireMeshGate(context.Background(), gateConfig(true), cardsOpt(&recCards{}, &calls), pool, nil,
-		deployment.NewRepo(pool, audit.NewJournal(pool)), foreignRotation{}, obs.New(&syncBuf{}))
+		deployment.NewRepo(pool, audit.NewJournal(pool)), foreignRotation{}, nil, obs.New(&syncBuf{}))
 	if err == nil {
 		t.Fatal("started with a rotation service that cannot ask Mesh")
 	}

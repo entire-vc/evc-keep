@@ -24,6 +24,8 @@ var ErrUnavailable = errors.New("gatecard: tracker unavailable")
 
 // Spec is the card to create.
 type Spec struct {
+	// NotificationOnly creates a pointer to the console without a human gate.
+	NotificationOnly bool
 	// Title and Body say what is asked: secret name, class, target kind,
 	// request id. No value, no provider text.
 	Title string
@@ -41,7 +43,7 @@ type Spec struct {
 // Cards creates and cancels the cards of confirmation requests.
 type Cards interface {
 	// Create makes the card, binds ExternalRef/RequestHash to it, arms the
-	// human gate and returns the card id.
+	// human gate unless NotificationOnly, and returns the card id.
 	Create(ctx context.Context, s Spec) (cardID string, err error)
 	// Cancel closes a card whose request lapsed. A card the tracker will not
 	// close is ErrRefused.

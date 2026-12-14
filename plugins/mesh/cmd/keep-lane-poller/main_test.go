@@ -41,6 +41,24 @@ func TestCheckTokenFileMode(t *testing.T) {
 	if checkTokenFile(filepath.Join(t.TempDir(), "missing")) == nil {
 		t.Error("missing file accepted")
 	}
+	realTok := filepath.Join(t.TempDir(), "real-token")
+	if err := os.WriteFile(realTok, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	symTok := filepath.Join(t.TempDir(), "sym-token")
+	if err := os.Symlink(realTok, symTok); err != nil {
+		t.Fatal(err)
+	}
+	if checkTokenFile(symTok) == nil {
+		t.Error("symlink token file accepted")
+	}
+	fifo := filepath.Join(t.TempDir(), "fifo-token")
+	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if checkTokenFile(fifo) == nil {
+		t.Error("fifo token file accepted")
+	}
 }
 
 // lockedBuf lets the test read what the running command has logged so far.

@@ -25,7 +25,7 @@ const e2ePlist = `<?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0">
 <dict>
 	<key>Label</key>
-	<string>vc.entire.e2e</string>
+	<string>com.example.e2e</string>
 	<key>EnvironmentVariables</key>
 	<dict>
 		<key>OTHER</key>
@@ -152,8 +152,25 @@ func TestKeepDeployRefusalByValueIsOnlyPolicyDenied(t *testing.T) {
 			return strings.ReplaceAll(strings.ReplaceAll(s, refName, "NAME"), otherField, tc.field)
 		}
 		ref := answer{normRef(refOut + refErr), normRef(w.status(refReq)), normRef(w.auditProjection(refReq))}
-		if len(answers) > 0 && answers[0] != ref {
-			t.Fatalf("%s: a refusal by value reads differently from a refusal by host policy:\n%+v\n%+v", tc.kind, answers[0], ref)
+		if len(answers) > 0 {
+			if answers[0].cli != ref.cli || answers[0].status != ref.status {
+				t.Fatalf("%s: a refusal by value reads differently from a refusal by host policy:\n%+v\n%+v", tc.kind, answers[0], ref)
+			}
+			// Value-refusal deploys reach /runners/jobs/value before the runner inspects
+			// the bytes, so they emit secret.material_issued unlike pre-value field refusals.
+			if !strings.Contains(answers[0].audit, "secret.material_issued|NAME|") {
+				t.Fatalf("%s: expected secret.material_issued audit row on value refusal:\n%s", tc.kind, answers[0].audit)
+			}
+			var rest []string
+			for _, line := range strings.Split(strings.TrimSuffix(answers[0].audit, "\n"), "\n") {
+				if !strings.HasPrefix(line, "secret.material_issued|") {
+					rest = append(rest, line)
+				}
+			}
+			withoutMaterial := strings.Join(rest, "\n") + "\n"
+			if withoutMaterial != ref.audit {
+				t.Fatalf("%s: value refusal audit outside material issuance differs from host-policy refusal:\ngot:\n%s\nwant:\n%s", tc.kind, withoutMaterial, ref.audit)
+			}
 		}
 		for i := 1; i < len(answers); i++ {
 			if answers[i] != answers[0] {

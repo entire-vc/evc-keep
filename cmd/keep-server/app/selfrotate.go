@@ -29,25 +29,63 @@ const maxBootstrapFile = 4096
 // errBootstrap carries no text of the file or the path.
 var errBootstrap = errors.New("mesh service token bootstrap refused")
 
-// wireSelfRotate starts the background rotation of the Mesh service token. It
-// does nothing unless KEEP_MESH_SELF_ROTATE=1 or seal-only is configured. The
-// token is sealed in the organisation's own store; the rotation itself is the
-// plugin's: a build without one stops the start instead of ignoring the
+// sealedSvcToken is the sealed Mesh service token of KEEP_MESH_SELF_ROTATE_ORG_ID:
+// the store and the fingerprint key of its organisation.
+type sealedSvcToken struct {
+	store *svctoken.Store
+	fpKey func(context.Context) (fingerprint.Key, error)
+}
+
+// sealSvcToken builds the store of the Mesh service token and seals the
+// bootstrap token into it, before anything that reads it is built: the
+// agent-key rotators take their token from the same store. Nil when neither
+// KEEP_MESH_SELF_ROTATE=1 nor seal-only is configured. The rotation itself is
+// the plugin's: a build without one stops the start instead of ignoring the
 // configuration, seal-only included.
-func wireSelfRotate(ctx context.Context, cfg config.Config, opts Options, local *builtin.Local, queue *restart.Repo, logger *slog.Logger) error {
+func sealSvcToken(ctx context.Context, cfg config.Config, opts Options, local *builtin.Local, logger *slog.Logger) (*sealedSvcToken, error) {
 	sr := cfg.MeshSelfRotate
 	if !sr.Enabled && !sr.SealOnly {
-		return nil
+		return nil, nil
 	}
 	if opts.SelfRotate == nil {
-		return errors.New("mesh service token self-rotation is configured (KEEP_MESH_SELF_ROTATE or KEEP_MESH_SVC_BOOTSTRAP_FILE) but this build has no Mesh plugin")
+		return nil, errors.New("mesh service token self-rotation is configured (KEEP_MESH_SELF_ROTATE or KEEP_MESH_SVC_BOOTSTRAP_FILE) but this build has no Mesh plugin")
 	}
 	prov := local.Provider(sr.OrgID, "", "", "")
 	store, err := selfRotateStore(prov, logger)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	return startSelfRotate(ctx, sr, opts, store, queue, prov.FingerprintKey, logger)
+	if err := bootstrapSvcToken(ctx, store, sr.BootstrapFile, prov.FingerprintKey, logger); err != nil {
+		return nil, err
+	}
+	return &sealedSvcToken{store: store, fpKey: prov.FingerprintKey}, nil
+}
+
+// rotatorTokens is what Options.Rotators gets: the sealed token read-only, or
+// an untyped nil when there is none, so a missing store never reads as a
+// sealed mode.
+func rotatorTokens(svc *sealedSvcToken) RotatorTokenSource {
+	if svc == nil {
+		return nil
+	}
+	return sealedTokenOnly{store: svc.store}
+}
+
+// sealedTokenOnly hands the plugin the token and nothing else of the store: a
+// type assertion on it reaches no Stage, Activate or Discard. In seal-only
+// the plugin gets no write access to the store at all.
+type sealedTokenOnly struct{ store *svctoken.Store }
+
+// Token implements RotatorTokenSource.
+func (s sealedTokenOnly) Token(ctx context.Context) (string, error) { return s.store.Token(ctx) }
+
+// wireSelfRotate starts the background rotation of the Mesh service token
+// sealed by sealSvcToken; nil svc (neither rotation nor seal-only) does nothing.
+func wireSelfRotate(ctx context.Context, cfg config.Config, opts Options, svc *sealedSvcToken, queue *restart.Repo, logger *slog.Logger) error {
+	if svc == nil {
+		return nil
+	}
+	return startSelfRotate(ctx, cfg.MeshSelfRotate, opts, svc.store, queue, svc.fpKey, logger)
 }
 
 // selfRotateStore keeps the token in the organization's builtin store. The
@@ -70,13 +108,10 @@ func logStagedLeft(store *svctoken.Store, logger *slog.Logger) {
 	})
 }
 
-// startSelfRotate seals the bootstrap token and, unless seal-only, starts the
-// rotation loop. Seal-only builds no rotation, so nothing calls Mesh and no
-// hook runs.
+// startSelfRotate starts the rotation loop over the store sealSvcToken
+// bootstrapped, unless seal-only. Seal-only builds no rotation, so nothing
+// calls Mesh and no hook runs.
 func startSelfRotate(ctx context.Context, sr config.MeshSelfRotate, opts Options, store *svctoken.Store, queue *restart.Repo, fpKey func(context.Context) (fingerprint.Key, error), logger *slog.Logger) error {
-	if err := bootstrapSvcToken(ctx, store, sr.BootstrapFile, fpKey, logger); err != nil {
-		return err
-	}
 	if sr.SealOnly {
 		logger.Info("mesh service token seal-only: rotation off")
 		return nil

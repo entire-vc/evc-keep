@@ -302,7 +302,7 @@ mutate echo-no-make-vars   policy.go    TestHostPolicyFieldRules   '"TARGET_ARCH
 mutate echo-no-toolchain   policy.go    TestHostPolicyFieldRules   '"SDKROOT": true, "DEVELOPER_DIR": true, "LIBRARY_PATH": true,' ''
 mutate echo-exception-none policy.go    TestHostPolicyFieldRules   'if credentialNames[name] {' 'if false {'
 mutate echo-exception-wide policy.go    TestHostPolicyFieldRules   'if credentialNames[name] {' 'if credentialNames[name] || strings.HasPrefix(name, "GIT_") || strings.HasPrefix(name, "NODE_") {'
-# Field name shape (threat model 7.1, card e1f0d8e5): credential-shaped names
+# Field name shape (threat model 7.1): credential-shaped names
 # by default, anything else only on the rule's explicit opt-in, reported by
 # Warnings; the echo list stays as the second layer.
 T=TestHostPolicyCredentialShapedFields
@@ -351,6 +351,12 @@ mutate discover-has-target     job.go    TestDiscoverJobValidateAndRoundTrip 'ca
 mutate discover-no-fpkey       job.go    TestDiscoverJobValidateAndRoundTrip 'return j.Action == ActionVerify || j.Action == ActionDiscover' 'return j.Action == ActionVerify'
 mutate discover-empty-tags     canonical.go TestDiscoverJobEncodingOmitsSecretAndTarget 'if j.Action == ActionDiscover {' 'if false {'
 mutate discover-policy-open    policy.go TestDiscoverIsDeniedByHostPolicyUntilEnabled 'return denied("discovery is not enabled in the host policy")' 'return nil'
+# yaml-scalar fields with a [name=value] list selector: the discovery policy
+# and the server reading findings take them; mcp-config does not.
+mutate yaml-selector-discovery-names policy_discovery.go TestYAMLSelectorFieldIsExactOnEverySurface 'yamlFieldRe.MatchString(n)' 'keyFieldRe.MatchString(n)'
+mutate yaml-selector-findings        discover_result.go TestYAMLSelectorFieldIsExactOnEverySurface '!yamlFieldRe.MatchString(f.Name)' '!keyFieldRe.MatchString(f.Name)'
+mutate yaml-selector-mcp             job.go TestMCPConfigRefusesYAMLSelector 'if t.Kind == TargetYAMLScalar {' 'if true {'
+mutate yaml-selector-value-unbounded job.go TestYAMLSelectorGrammarRefusals '=[A-Za-z0-9_.-]{1,64}' '=[A-Za-z0-9_.-]{1,65}'
 mutate discover-failed-findings discover_result.go TestDecodeDiscoverResult '|| len(r.Findings) != 0 {' '{'
 mutate discover-finding-keys   discover_result.go TestDecodeDiscoverResult 'if !exactKeys(f, findingKeys) {' 'if f == nil {'
 mutate discover-required-fields discover_result.go TestDecodeDiscoverResult 'if v, ok := m[n]; !ok || bytes.Equal(bytes.TrimSpace(v), []byte("null")) {' 'if _, ok := m[n]; !ok && false {'
@@ -372,6 +378,16 @@ mutate discover-roots-cap    policy_discovery.go TestDiscoveryPolicyValidate '||
 mutate discover-uids-cap     policy_discovery.go TestDiscoveryPolicyValidate '|| len(r.TrustedUIDs) > maxDiscoveryUIDs' '|| false'
 mutate discover-name-shape   policy_discovery.go TestDiscoveryPolicyValidate 'if !valid || names[n] {' 'if names[n] && valid {'
 mutate discover-no-section-open policy.go TestDiscoverIsDeniedByHostPolicyUntilEnabled 'if p.Discovery == nil {' 'if false {'
+
+# yaml-scalar opt-in allow_write: deploy requires allow_write: true on a
+# matching yaml-scalar rule, non-yaml-scalar rules reject allow_write: true,
+# and read-only yaml-scalar rules never grant consumer restarts or healthchecks.
+mutate yaml-allow-write-non-yaml-kind   policy.go TestYAMLAllowWriteOptInContract 'if r.AllowWrite && r.Kind != TargetYAMLScalar {' 'if false {'
+mutate yaml-allow-write-deploy-open     policy.go TestYAMLAllowWriteOptInContract 'if j.Action == ActionDeploy && t.Kind == TargetYAMLScalar && !r.AllowWrite {' 'if false {'
+mutate yaml-allow-write-verify-blocked  policy.go TestYAMLAllowWriteOptInContract 'if j.Action == ActionDeploy && t.Kind == TargetYAMLScalar && !r.AllowWrite {' 'if t.Kind == TargetYAMLScalar && !r.AllowWrite {'
+MUTATION_OCCURRENCE=1 mutate yaml-allow-write-health-from-ro   policy.go TestYAMLAllowWriteOptInContract 'if t.Kind == TargetYAMLScalar && !r.AllowWrite {' 'if false {'
+MUTATION_OCCURRENCE=2 mutate yaml-allow-write-consumer-from-ro policy.go TestYAMLAllowWriteOptInContract 'if t.Kind == TargetYAMLScalar && !r.AllowWrite {' 'if false {'
+mutate yaml-supports-deploy-off         job.go    TestYAMLAllowWriteOptInContract '	case ActionDeploy:' '	case ActionDeploy: if k == TargetYAMLScalar { return false }'
 
 # And the unmutated tree must be green, or every "red" above means nothing.
 if mutation_apply_only; then

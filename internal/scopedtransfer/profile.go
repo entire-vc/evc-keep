@@ -35,18 +35,18 @@ const ProfileVersionStoreMode = 2
 // This pin does not prove an actual database matches the expected catalog;
 // the trusted reader must still verify columns, constraints, functions,
 // triggers, roles and applied migrations before constructing the inventory.
-const MigrationSetID = "sha256:e22415e8194690898437c8e7394b6dc1aa26cc2905c3c46f06c4c223ae161c78"
+const MigrationSetID = "sha256:1fa1c8395b50c0fa826675f6d1f69738710c87543ea9bed611c04e9220c1a92e"
 
 // CatalogID pins the live schema catalog (columns, constraints, indexes,
 // triggers, functions, row-level security) that the supported migrations
 // produce on PostgreSQL 17. A reader recomputes it from the database itself
 // on the source and on the target; a hand-altered column or constraint under
 // an unchanged migration history changes it and is refused.
-const CatalogID = "sha256:425a59d7899a9a034cf45b6d21957989aa8a2f4dc9a0c19f95e6e75aae1bf568"
+const CatalogID = "sha256:2ee6e27c4971f0b5541734d6e04d8c86b8678446032d22e2fe211ef07bae5533"
 
 const (
 	// SchemaVersion is the only migration version classified by this registry.
-	SchemaVersion int64 = 69
+	SchemaVersion int64 = 89
 	// MaxTableRows and MaxSnapshotRows bound the metadata plan. The transport
 	// must independently bound bytes, allocations and serialized row sizes.
 	MaxTableRows    int64 = 1_000_000
@@ -64,7 +64,8 @@ const (
 	CopyRows Disposition = iota + 1
 	// RewrapRows preserves KEK identities and changes only their wrapping.
 	RewrapRows
-	// OmitCredentials never exports native tokens or console sessions. Like
+	// OmitCredentials never exports native tokens, console sessions or
+	// second-factor enrollment windows. Like
 	// NodeLocal, the source may hold any number of them: they are counted for
 	// classification, the manifest records zero rows, and the target issues
 	// its own credentials after import.
@@ -116,8 +117,16 @@ var tablePolicies = [...]TablePolicy{
 	{"approval_requests", RequireEmpty},
 	{"deployment_jobs", RequireEmpty},
 	{"console_sessions", OmitCredentials},
+	{"device_requests", OmitCredentials},
+	// Connections and mappings depend on credentials and runners local to the source.
+	{"integration_connections", OmitCredentials},
+	{"integration_host_mappings", OmitCredentials},
+	{"integration_mapping_challenges", OmitCredentials},
+	{"recovery_codes", RequireEmpty},
+	{"console_enroll_windows", OmitCredentials},
 	{"exec_templates", RequireEmpty},
 	{"rotation_runs", RequireEmpty},
+	{"rotation_incidents", RequireEmpty},
 	{"rotation_steps", RequireEmpty},
 	{"rotation_secret_epochs", RequireEmpty},
 	{"carrier_verifications", RequireEmpty},
@@ -141,6 +150,9 @@ var tablePolicies = [...]TablePolicy{
 	{"mesh_rotator_pending_installs", RequireEmpty},
 	{"mesh_rotator_bindings", CopyRows},
 	{"restart_requests", RequireEmpty},
+	{"console_totp", RequireEmpty},
+	// Channel credentials use an internal envelope scope outside the transfer profile.
+	{"org_alert_channels", RequireEmpty},
 	{"scoped_transfer_ledger", NodeLocal},
 }
 

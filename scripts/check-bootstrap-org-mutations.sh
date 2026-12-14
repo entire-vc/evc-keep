@@ -1,9 +1,10 @@
 #!/bin/sh
-# Proves the keep-server bootstrap-org and issue-admin-token tests can fail: in a scratch copy of the
+# Proves the keep-server operator command tests can fail: in a scratch copy of the
 # tree, switch off one property of cmd/keep-server/app/bootstrap.go (or of
 # tenancy.CreateOrganizationUniqueName, identity.WriteTokenFile or
 # catalog.EnsureDefaultBuiltinStore, which it uses, of bind-default-store, or
-# of set-deploy-policy and deployment.SetPolicy behind it)
+# of set-deploy-policy and deployment.SetPolicy behind it, or of org-admin and
+# identity.SetOrgAdmin behind it)
 # at a time and require the designated test to go red. Needs a PostgreSQL
 # (KEEP_DATABASE_URL): without one the tests would skip, which is not red.
 set -eu
@@ -122,7 +123,16 @@ mutate issue-undelivered-not-revoked 'if ids.Revoke(context.WithoutCancel(ctx), 
 mutate issue-revoke-audit-error-ignored 'if err := issueAppend(context.WithoutCancel(ctx), pool, logger, audit.Record{' 'if err := issueAppendIgnored(context.WithoutCancel(ctx), pool, logger, audit.Record{' TestIssueAdminToken_UndeliveredRevocationJournalFailureReported 'func issueAdminTokenFail(' 'func issueAppendIgnored(ctx context.Context, pool *pgxpool.Pool, logger *slog.Logger, r audit.Record) error { _ = issueAppend(ctx, pool, logger, r); return nil }
 
 func issueAdminTokenFail('
-src=cmd/keep-server/app/bootstrap.go
+# provision-agent / agent-grants: closed grants, org-admin sponsorship and
+# file-only token delivery. No-op mutants remove the complete validation call.
+src=cmd/keep-server/app/provisionagent.go
+mutate provision-approve-accepted 'case "rotate", "create_ref", "adopt_carrier":' 'case "rotate", "create_ref", "adopt_carrier", "approve":' TestProvisionAgent_Refusals
+mutate provision-sponsor-role-unchecked 'status != "active" || role != "admin"' 'status != "active" || role == ""' TestProvisionAgent_Refusals
+mutate provision-sponsor-check-noop 'if status != "active" || role != "admin" {' 'if false {' TestProvisionAgent_Refusals
+MUTATION_OCCURRENCE=1 mutate provision-grant-check-noop 'if !validAgentGrant(permission) {' 'if false {' TestProvisionAgent_Refusals
+MUTATION_OCCURRENCE=2 mutate grants-check-noop 'if !validAgentGrant(permission) {' 'if false {' TestAgentGrants_AddRemoveAndRefusals
+mutate provision-token-in-stdout 'dest, strings.Join(grants, ","))' 'dest+identity.Reveal(issued.Token), strings.Join(grants, ","))' TestProvisionAgent_ReceiptCanary
+mutate grants-revoke-noop '`DELETE FROM agent_grants WHERE org_id=$1 AND agent_id=$2 AND permission=$3`' '`SELECT $1::uuid,$2::uuid,$3::text`' TestProvisionAgent_SponsorApprovesProdAdoption
 
 # the default store: bootstrap-org binds one, bind-default-store does the same
 # for an existing org, catalog.EnsureDefaultBuiltinStore does it atomically,
@@ -180,9 +190,29 @@ mutate policy-startup-raw 'return setDeployPolicyFail(stderr, apperr.ClassNotRea
 mutation_connect_faults_are_mutants=0
 mutate policy-limit-unchecked 'if maxSet && (*maxPerHour < 1 || *maxPerHour > 1000) {' 'if false && maxSet {' $refusals
 
+# org-admin: the admin role at org scope for a user of that org only, journaled
+# in the same transaction; "off" refused for the last admin and, under the
+# console 2FA requirement, when no remaining approver has a confirmed TOTP.
+# Each guard has a weakened mutant and a no-op mutant (the call removed).
+pkg=cmd/keep-server/app
+src=internal/identity/orgadmin.go
+mutate orgadmin-journal-dropped 'rec, err := r.journal.AppendTx(ctx, tx, audit.Record{' 'rec, err := orgAdminNoJournal(ctx, tx, audit.Record{' TestOrgAdmin_Grant '// RoleOrNone names' 'func orgAdminNoJournal(_ context.Context, _ pgx.Tx, r audit.Record) (audit.Record, error) { return r, nil }
+
+// RoleOrNone names'
+mutate orgadmin-journal-wrong-action 'Action: audit.ActionOrgMembershipChanged,' 'Action: audit.ActionConsoleRequire2FAChanged,' TestOrgAdmin_Grant
+mutate orgadmin-last-admin-weakened 'if admins == 0 {' 'if admins < 0 {' TestOrgAdmin_LastAdminRefused
+mutate orgadmin-last-admin-noop 'if err := r.orgAdminRemains(ctx, tx, org, scope); err != nil {' 'if false {' TestOrgAdmin_LastAdminRefused
+mutate orgadmin-kind-unchecked-agent 'if err := r.principalExists(ctx, KindUser, org, user); err != nil {' 'if err := error(nil); err != nil {' TestOrgAdmin_AgentAndServiceRefused
+mutate orgadmin-kind-unchecked-other-org 'if err := r.principalExists(ctx, KindUser, org, user); err != nil {' 'if err := error(nil); err != nil {' TestOrgAdmin_OtherOrgUserRefused
+mutate orgadmin-totp-mirror-weakened 'if ok {' 'if ok || true {' TestOrgAdmin_Require2FAWithoutEnrolledApproverRefused
+mutate orgadmin-totp-mirror-noop 'if err := enrolledApproverRemains(ctx, tx, org, enrolled); err != nil {' 'if false {' TestOrgAdmin_Require2FAWithoutEnrolledApproverRefused
+mutate orgadmin-repeat-grant-journaled 'case on && change.Previous == RoleAdmin, !on && change.Previous != RoleAdmin:' 'case !on && change.Previous != RoleAdmin:' TestOrgAdmin_RepeatGrantIsNoop
+mutate orgadmin-off-deletes-any-role 'case on && change.Previous == RoleAdmin, !on && change.Previous != RoleAdmin:' 'case on && change.Previous == RoleAdmin, !on && change.Previous == "":' TestOrgAdmin_Revoke
+mutate orgadmin-member-not-replaced '`UPDATE memberships SET role='"'"'admin'"'"' WHERE' '`UPDATE memberships SET role=role WHERE' TestOrgAdmin_MemberBecomesAdmin
+
 if mutation_apply_only; then
 	:
-elif (cd "$root" && go test -timeout 180s -count=1 -run 'TestBootstrapOrg|TestIssueAdminToken|TestBindDefaultStore|TestWriteTokenFile|TestEnsureDefaultBuiltinStore|TestSetDeployPolicy|TestSetPolicy|TestDecodePolicy|TestPolicyChangeReason' ./cmd/keep-server/app/ ./internal/identity/ ./internal/catalog/ ./internal/deployment/ >/dev/null 2>&1); then
+elif (cd "$root" && go test -timeout 180s -count=1 -run 'TestBootstrapOrg|TestOrgAdmin|TestIssueAdminToken|TestProvisionAgent|TestAgentGrants|TestAgentCommands|TestBindDefaultStore|TestWriteTokenFile|TestEnsureDefaultBuiltinStore|TestSetDeployPolicy|TestSetPolicy|TestDecodePolicy|TestPolicyChangeReason' ./cmd/keep-server/app/ ./internal/identity/ ./internal/catalog/ ./internal/deployment/ >/dev/null 2>&1); then
 	echo "ok   baseline: tests green on the real code"
 else
 	echo "FAIL baseline: tests are red on the real code"

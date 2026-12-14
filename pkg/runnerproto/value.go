@@ -102,6 +102,10 @@ func Info(j Job) []byte {
 	// to the old context, which did not bind scope or provider.
 	e.str(tagSecretScope, j.Secret.Scope)
 	e.str(tagProvider, j.Secret.Provider)
+	if j.Exec.HasVersionPair() {
+		e.str(tagExecReplacementVersion, j.Exec.ReplacementVersion)
+		e.str(tagExecReplacementFingerprint, j.Exec.ReplacementFingerprint)
+	}
 	return e.b.Bytes()
 }
 

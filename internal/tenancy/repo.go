@@ -247,6 +247,21 @@ type Agent struct {
 
 // CreateAgent inserts a new active agent sponsored by sponsor.
 func (r *Repo) CreateAgent(ctx context.Context, org, sponsor uuid.UUID, name string) (Agent, error) {
+	return insertAgent(ctx, r.pool, org, sponsor, name)
+}
+
+// CreateAgentTx creates an agent in the caller transaction. The caller
+// must roll back on error.
+func (r *Repo) CreateAgentTx(ctx context.Context, tx pgx.Tx, org, sponsor uuid.UUID, name string) (Agent, error) {
+	if tx == nil {
+		return Agent{}, errors.New("tenancy: transaction is required")
+	}
+	return insertAgent(ctx, tx, org, sponsor, name)
+}
+
+func insertAgent(ctx context.Context, db interface {
+	QueryRow(context.Context, string, ...any) pgx.Row
+}, org, sponsor uuid.UUID, name string) (Agent, error) {
 	if err := metatext.Validate("name", name, metatext.NameLimit); err != nil {
 		return Agent{}, err
 	}
@@ -255,7 +270,7 @@ func (r *Repo) CreateAgent(ctx context.Context, org, sponsor uuid.UUID, name str
 		return Agent{}, fmt.Errorf("tenancy: generate agent id: %w", err)
 	}
 	var a Agent
-	err = r.pool.QueryRow(ctx,
+	err = db.QueryRow(ctx,
 		`INSERT INTO agents (id, org_id, sponsor_user_id, name) VALUES ($1, $2, $3, $4)
 		 RETURNING id, org_id, sponsor_user_id, name, external_ref, status, created_at`,
 		id, org, sponsor, name,

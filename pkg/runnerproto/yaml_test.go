@@ -8,8 +8,13 @@ import (
 func TestYAMLTargetIsReadOnlyAndExact(t *testing.T) {
 	j := deployJob(t)
 	j.Target.Kind, j.Target.Field = TargetYAMLScalar, "mcp_servers.bridge.env.API_KEY"
-	if err := j.Validate(); err == nil {
-		t.Fatal("YAML deploy accepted")
+	if err := j.Validate(); err != nil {
+		t.Fatalf("YAML deploy structure refused: %v", err)
+	}
+	p := testPolicy()
+	p.Targets = []TargetRule{{Kind: TargetYAMLScalar, PathPrefixes: []string{"/etc/keep"}, Fields: []string{j.Target.Field}}}
+	if err := Check(j, p); err == nil {
+		t.Fatal("YAML deploy accepted without allow_write")
 	}
 	j.Action = ActionVerify
 	if err := j.Validate(); err != nil {

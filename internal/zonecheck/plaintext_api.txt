@@ -14,16 +14,22 @@ internal/builtin.ErrLevelRequest: error
 internal/builtin.ErrLevelWeakening: error
 internal/builtin.ErrMeshSecretInvalid: error
 internal/builtin.ErrMeshSecretNotFound: error
+internal/builtin.ErrTOTPInvalid: error
+internal/builtin.ErrTOTPLocked: error
+internal/builtin.ErrTOTPNoPending: error
+internal/builtin.ErrTOTPNotEnrolled: error
 internal/builtin.ErrTransferAuth: error
 internal/builtin.ErrTransferBundle: error
 internal/builtin.ErrTransferRewrap: error
 internal/builtin.ErrTransferTransport: error
 internal/builtin.KeyEvent: struct{Action string; Org string; Actor string; SecretID string; Version string; From string; To string; Reason string; RequestID string; Rewrapped int; Unchanged int; Retired int; Purged int}
 internal/builtin.KeyLevelResult: struct{Level string; Rewrapped int; Unchanged int; Retired int}
+internal/builtin.Local.AlertChannels: func() notify.OrgAlertChannels
 internal/builtin.Local.MeshVault: func() *builtin.MeshVault
 internal/builtin.Local.Provider: func(org string, workspace string, project string, user string) *builtin.Provider
 internal/builtin.Local.SealMaterial: func(ctx context.Context, s dispatch.Snapshot, recipient []byte) (runnerproto.ValueEnvelope, error)
 internal/builtin.Local.Sealer: func() *sealer.Sealer
+internal/builtin.Local.TOTPVault: func() *builtin.TOTPVault
 internal/builtin.Local: struct{pool *pgxpool.Pool; seal *sealer.Sealer; log *slog.Logger}
 internal/builtin.LockConn: func(ctx context.Context) (builtin.TxBeginner, bool)
 internal/builtin.MeshCheckpoint.Restore: func(ctx context.Context) error
@@ -73,10 +79,19 @@ internal/builtin.Provider.Resolve: func(ctx context.Context, ref provider.Ref) (
 internal/builtin.Provider.Version: func(ctx context.Context, ref provider.Ref) (provider.Meta, error)
 internal/builtin.Provider.Write: func(ctx context.Context, ref provider.Ref, v secret.Value) (provider.Meta, error)
 internal/builtin.Provider: struct{scope sealer.Scope; seal *sealer.Sealer; db *builtin.store; log *slog.Logger; unavailable atomic.Bool}
+internal/builtin.PurgeOrgKEKs: func(ctx context.Context, pool *pgxpool.Pool, org string, actor string, onEvent func(builtin.KeyEvent)) (int, error)
 internal/builtin.ReadTransferBundle: func(recipientPriv []byte, tc builtin.TransferContext, sealed []byte, target builtin.TransferRoot) (scopedtransfer.Manifest, *store.TransferRows, error)
+internal/builtin.RootRotateResult: struct{Orgs int; Rewrapped int}
+internal/builtin.RotateRootKey: func(ctx context.Context, pool *pgxpool.Pool, oldFile string, oldID string, newFile string, newID string, orgFilter string) (builtin.RootRotateResult, error)
 internal/builtin.SealDiscoverKey: func(j runnerproto.Job, recipient []byte, key fingerprint.Key) (runnerproto.ValueEnvelope, error)
 internal/builtin.SealRunnerKey: func(j runnerproto.Job, recipient []byte, key fingerprint.Key) (runnerproto.ValueEnvelope, error)
 internal/builtin.SealRunnerMaterial: func(j runnerproto.Job, recipient []byte, value secret.Value, key fingerprint.Key) (runnerproto.ValueEnvelope, error)
+internal/builtin.TOTPVault.Begin: func(ctx context.Context, org uuid.UUID, user uuid.UUID, account string, issuer string) (otpauthURI string, err error)
+internal/builtin.TOTPVault.Confirm: func(ctx context.Context, org uuid.UUID, user uuid.UUID, code string, now time.Time) (bool, error)
+internal/builtin.TOTPVault.Enrolled: func(ctx context.Context, org uuid.UUID, user uuid.UUID) (bool, error)
+internal/builtin.TOTPVault.Erase: func(ctx context.Context, org uuid.UUID, user uuid.UUID) error
+internal/builtin.TOTPVault.Verify: func(ctx context.Context, org uuid.UUID, user uuid.UUID, code string, now time.Time) (bool, error)
+internal/builtin.TOTPVault: struct{local *builtin.Local; rand io.Reader}
 internal/builtin.TransferContext: struct{Protocol string; Transfer string; Source string; Target string; Snapshot string; Org string; Workspace string; Schema uint64; RecipientPub []byte}
 internal/builtin.TransferRoot.GoString: func() string
 internal/builtin.TransferRoot.String: func() string
@@ -84,6 +99,11 @@ internal/builtin.TransferRoot: struct{k sealer.RootKey}
 internal/builtin.TryLockKeyLevel: func(ctx context.Context, pool *pgxpool.Pool, org string) (lctx context.Context, release func(context.Context), ok bool, err error)
 internal/builtin.TxBeginner: interface{Begin(ctx context.Context) (pgx.Tx, error)}
 internal/builtin.ValidKeyLevel: func(name string) bool
+internal/builtin.alertChannels.Configure: func(ctx context.Context, org uuid.UUID, kind string, destination string, token string) error
+internal/builtin.alertChannels.Deliver: func(ctx context.Context, org uuid.UUID, body []byte, incident notify.IncidentNotice) (bool, error)
+internal/builtin.alertChannels.Disable: func(ctx context.Context, org uuid.UUID, kind string) error
+internal/builtin.alertChannels.SendTest: func(ctx context.Context, org uuid.UUID, kind string) error
+internal/builtin.alertChannels.Settings: func(ctx context.Context, org uuid.UUID) ([]notify.ChannelStatus, error)
 internal/builtin.eventSink.Record: func(e sealer.Event)
 internal/builtin.silentAuditor.Record: func(sealer.Event)
 internal/builtin.store.ActiveFor: func(ctx context.Context, org string, domainKey string) (sealer.KEKRecord, error)
@@ -187,6 +207,7 @@ internal/runner.Credential.String: func() string
 internal/runner.Credential: struct{Key ed25519.PrivateKey; DeliveryKey *ecdh.PrivateKey; CertDER []byte; CACertDER []byte; SignKeyID string; SignPubKey ed25519.PublicKey; Host string}
 internal/runner.Load: func(dir string) (runner.Credential, error)
 internal/runner.Save: func(dir string, c runner.Credential) error
+internal/runner.SaveRenewedCertificate: func(dir string, cert *x509.Certificate) error
 internal/runner/deploy.Apply: func(ctx context.Context, j runnerproto.Job, p runnerproto.HostPolicy, v secret.Value, d deploy.Deps) runnerproto.Result
 internal/runner/deploy.Deps: struct{Key fingerprint.Key; Log *slog.Logger; Now func() time.Time; Health func(ctx context.Context, t runnerproto.Target, h runnerproto.HealthCheck) health.Outcome; WriteOptions []targets.Option}
 internal/runner/discover.Compare: func(key fingerprint.Key, findings []discover.Finding, known []discover.KnownCarrier) ([]discover.Observation, error)
@@ -213,7 +234,7 @@ internal/runner/execrun.Netns.Sweep: func()
 internal/runner/execrun.Netns: struct{ChildUID uint32; ChildGID uint32; once sync.Once; ip string; nft string; priv string; ok bool; hasNft bool; lim string; mu sync.Mutex; used map[int]bool}
 internal/runner/execrun.Outcome: struct{ExitCode int; Stdout string; Stderr string; Truncated bool}
 internal/runner/execrun.Pin: struct{Host string; Addr netip.AddrPort}
-internal/runner/execrun.Plan: struct{TemplateID string; Bin string; Args []string; SecretEnv []string; Mode execpolicy.NetMode; Dests []execpolicy.Destination}
+internal/runner/execrun.Plan: struct{TemplateID string; Bin string; Args []string; SecretEnv []string; Mode execpolicy.NetMode; Dests []execpolicy.Destination; versionPair bool}
 internal/runner/execrun.Prepare: func(j runnerproto.Job, p runnerproto.HostPolicy) (execrun.Plan, error)
 internal/runner/execrun.Run: func(ctx context.Context, pl execrun.Plan, v secret.Value, p runnerproto.HostPolicy, d execrun.Deps) (execrun.Outcome, runnerproto.ErrorClass)
 internal/runner/execrun.capWriter.Write: func(b []byte) (int, error)
@@ -230,8 +251,9 @@ internal/runner/loop.HTTPTransport.FetchValue: func(ctx context.Context, jobID s
 internal/runner/loop.HTTPTransport.NextJob: func(ctx context.Context) (*runnerproto.SignedJob, error)
 internal/runner/loop.HTTPTransport.SendDiscoverResult: func(ctx context.Context, jobID string, r runnerproto.DiscoverResult) error
 internal/runner/loop.HTTPTransport.SendResult: func(ctx context.Context, jobID string, r runnerproto.Result) error
-internal/runner/loop.HTTPTransport: struct{base string; client *http.Client}
+internal/runner/loop.HTTPTransport: struct{base string; client *http.Client; renewal *loop.certificateRenewal}
 internal/runner/loop.NewHTTPTransport: func(server string, cred runner.Credential, serverCA *x509.CertPool) (*loop.HTTPTransport, error)
+internal/runner/loop.NewRenewingHTTPTransport: func(server string, cred runner.Credential, serverCA *x509.CertPool, dir string) (*loop.HTTPTransport, error)
 internal/runner/loop.OpenOutbox: func(dir string) (*loop.Outbox, error)
 internal/runner/loop.Outbox.Ack: func(jobID string) error
 internal/runner/loop.Outbox.Begin: func(jobID string) error
@@ -257,11 +279,11 @@ internal/targets.Observe: func(t runnerproto.Target, owner int64, agentUIDs []in
 internal/targets.Option: func(*targets.writeOptions)
 internal/targets.OwnerOf: func(t runnerproto.Target, agentUIDs []int64, agentGIDs []int64) (uid int64, exists bool, err error)
 internal/targets.SameFingerprint: func(a string, b string) bool
-internal/targets.VerifyCarrier: func(roots []string, ordinal int, c meshkey.Carrier, want string, fpKey fingerprint.Key) (targets.VerifyResult, error)
 internal/targets.VerifyResult: string
 internal/targets.WithSystemdCredPlaintextFallback: func(notice func(path string)) targets.Option
 internal/targets.Write: func(t runnerproto.Target, v secret.Value, agentUIDs []int64, agentGIDs []int64, fpKey fingerprint.Key, opts ...targets.Option) (string, error)
 internal/targets.YAMLObservation: struct{Field string; Fingerprint string; Length int}
+internal/targets.yamlTemplateBuffer.Write: func(p []byte) (int, error)
 pkg/fingerprint.Compute: func(k fingerprint.Key, v secret.Value) (string, error)
 pkg/fingerprint.ErrKeyID: error
 pkg/fingerprint.ErrKeySize: error
@@ -286,6 +308,7 @@ pkg/fingerprint.Parse: func(s string) (fingerprint.Parsed, error)
 pkg/fingerprint.Parsed: struct{KeyID string; Tag string}
 pkg/fingerprint.Valid: func(s string) bool
 pkg/fingerprint.VerifyMAC: func(v secret.Value, msg []byte, tag []byte) bool
+pkg/fingerprint.VerifyTOTP: func(v secret.Value, code string, now time.Time) (step int64, ok bool)
 pkg/provider.Capabilities: struct{Versioning bool; Write bool; Disable bool; AuditLink bool}
 pkg/provider.Class: func(err error) error
 pkg/provider.Classes: []error

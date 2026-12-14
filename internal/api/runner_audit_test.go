@@ -203,7 +203,7 @@ func TestRunnerAuditSuccessRollback(t *testing.T) {
 				t.Fatal("runner INSERT survived audit failure")
 			}
 			if action == "renew" {
-				if err := registry.NewRepo(db).CheckActive(context.Background(), org, enrolled.RunnerID, leaf.SerialNumber.String()); err != nil {
+				if err := registry.NewRepo(db).CheckActive(context.Background(), org, enrolled.RunnerID, leaf.DNSNames[0], leaf.SerialNumber.String()); err != nil {
 					t.Fatal("serial UPDATE survived audit failure")
 				}
 			}

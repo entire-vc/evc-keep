@@ -6,6 +6,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"net"
 	"net/netip"
 	"os"
 	"regexp"
@@ -26,10 +27,15 @@ type Config struct {
 	MeshGate MeshGate
 	// MeshSelfRotate is the background rotation of the Mesh service token; the zero value is off.
 	MeshSelfRotate MeshSelfRotate
-	// HTTPAddr is KEEP_HTTP_ADDR, e.g. ":8080". Defaults to ":8080". Serves
-	// only /healthz and /readyz — see cmd/keep-server's own doc for why
+	// HTTPAddr is KEEP_HTTP_ADDR, e.g. "127.0.0.1:8080". Defaults to
+	// "127.0.0.1:8080". Serves only /healthz, /readyz and /version unless
+	// BehindTLSProxy is enabled — see cmd/keep-server's own doc for why
 	// every credential-bearing route lives on RunnerAddr instead.
 	HTTPAddr string
+	// BehindTLSProxy is KEEP_BEHIND_TLS_PROXY ("1" enables; "0" or "" disables).
+	// When true, KEEP_HTTP_ADDR must resolve to a loopback host and the plain
+	// HTTP listener serves the full API router for a local TLS-terminating proxy.
+	BehindTLSProxy bool
 	// RunnerAddr is KEEP_RUNNER_ADDR, the TLS listener every runner
 	// registration/enrollment/renewal/revocation route is served from.
 	// Defaults to ":8443".
@@ -52,6 +58,10 @@ type Config struct {
 	// DevEphemeralTLS allows a self-signed listener certificate only when
 	// KEEP_DEV_EPHEMERAL_TLS is exactly "1".
 	DevEphemeralTLS bool
+	// ExecVersionPairs enables production and nonproduction version pairs.
+	ExecVersionPairs bool
+	// NonprodExecVersionPairs enables only the nonproduction contract.
+	NonprodExecVersionPairs bool
 	// CatalogRatePerMinute and CatalogBurst are KEEP_CATALOG_RATE_PER_MINUTE
 	// and KEEP_CATALOG_BURST: the per-principal limit on the secret catalog
 	// routes. Zero means the defaults (60 a minute, burst 20).
@@ -118,6 +128,29 @@ func positiveInt(name string) (int, error) {
 	return n, nil
 }
 
+func behindTLSProxy() (bool, error) {
+	switch os.Getenv("KEEP_BEHIND_TLS_PROXY") {
+	case "", "0":
+		return false, nil
+	case "1":
+		return true, nil
+	default:
+		return false, errors.New(`KEEP_BEHIND_TLS_PROXY must be "", "0", or "1"`)
+	}
+}
+
+func isLoopbackListenAddr(addr string) bool {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return false
+	}
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip, err := netip.ParseAddr(host)
+	return err == nil && ip.IsLoopback()
+}
+
 // FromEnv reads Config from the process environment.
 func FromEnv() (Config, error) {
 	dsn := os.Getenv("KEEP_DATABASE_URL")
@@ -126,7 +159,14 @@ func FromEnv() (Config, error) {
 	}
 	addr := os.Getenv("KEEP_HTTP_ADDR")
 	if addr == "" {
-		addr = ":8080"
+		addr = "127.0.0.1:8080"
+	}
+	behindProxy, err := behindTLSProxy()
+	if err != nil {
+		return Config{}, err
+	}
+	if behindProxy && !isLoopbackListenAddr(addr) {
+		return Config{}, errors.New("KEEP_BEHIND_TLS_PROXY=1 requires KEEP_HTTP_ADDR to bind a loopback address")
 	}
 	runnerAddr := os.Getenv("KEEP_RUNNER_ADDR")
 	if runnerAddr == "" {
@@ -172,11 +212,15 @@ func FromEnv() (Config, error) {
 		MeshGate:             gate,
 		MeshSelfRotate:       selfRotate,
 		HTTPAddr:             addr,
+		BehindTLSProxy:       behindProxy,
 		RunnerAddr:           runnerAddr,
 		RootKeyFile:          os.Getenv("KEEP_ROOT_KEY_FILE"),
 		RootKeyID:            rootKeyID,
 		ServerTLSCertFile:    os.Getenv("KEEP_SERVER_TLS_CERT_FILE"),
 		ServerTLSKeyFile:     os.Getenv("KEEP_SERVER_TLS_KEY_FILE"),
 		DevEphemeralTLS:      os.Getenv("KEEP_DEV_EPHEMERAL_TLS") == "1",
+
+		ExecVersionPairs:        os.Getenv("KEEP_EXEC_VERSION_PAIRS") == "1",
+		NonprodExecVersionPairs: os.Getenv("KEEP_NONPROD_EXEC_VERSION_PAIRS") == "1",
 	}, nil
 }

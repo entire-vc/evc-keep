@@ -21,7 +21,7 @@ class CarrierDriver(unittest.TestCase):
         calls = [shlex.split(match.replace("\\\n", "")) for match in
                  re.findall(r"^mutate [^\n]*(?:\n[^\n]*)*?\n(?=mutate |\n|#)",
                             inventory, re.MULTILINE)]
-        self.assertEqual(len(calls), 61)
+        self.assertEqual(len(calls), 80)
         sources = {call[2] for call in calls}
         witnesses = sorted({w for call in calls for w in call[5].split()})
         with tempfile.TemporaryDirectory() as tmp:
@@ -88,7 +88,7 @@ class CarrierDriver(unittest.TestCase):
     def test_complete_named_reds_and_baseline(self):
         run = self.run_driver()
         self.assertEqual(run.returncode, 0, run.stdout)
-        self.assertEqual(run.stdout.count("tests went red"), 61)
+        self.assertEqual(run.stdout.count("tests went red"), 80)
         self.assertIn("confirmed on: TestMetadataCanary TestMetadataSerializationRefused", run.stdout)
         self.assertIn("baseline: tests green on the real code (0 SKIP)", run.stdout)
 
@@ -113,7 +113,7 @@ class CarrierDriver(unittest.TestCase):
     def test_product_deadline_red_is_valid(self):
         run = self.run_driver("context-deadline", shard=(4, 4))
         self.assertEqual(run.returncode, 0, run.stdout)
-        self.assertEqual(run.stdout.count("tests went red"), 15)
+        self.assertEqual(run.stdout.count("tests went red"), 20)
 
     def test_setup_failure_cannot_count_as_red(self):
         run = self.run_driver("setup", shard=(4, 4))
@@ -123,7 +123,7 @@ class CarrierDriver(unittest.TestCase):
     def test_product_constraint_red_is_valid(self):
         run = self.run_driver("constraint", shard=(4, 4))
         self.assertEqual(run.returncode, 0, run.stdout)
-        self.assertEqual(run.stdout.count("tests went red"), 15)
+        self.assertEqual(run.stdout.count("tests went red"), 20)
 
     def test_all_shards_cover_the_inventory_and_baseline(self):
         total = 0
@@ -132,7 +132,7 @@ class CarrierDriver(unittest.TestCase):
             run = self.run_driver(shard=(index, 4))
             self.assertEqual(run.returncode, 0, run.stdout)
             count = run.stdout.count("tests went red")
-            expected = 16 if index == 1 else 15
+            expected = 20
             self.assertEqual(count, expected)
             self.assertIn(f"shard {index}/4: {expected} selected mutants", run.stdout)
             self.assertIn("baseline: tests green on the real code (0 SKIP)", run.stdout)
@@ -140,8 +140,8 @@ class CarrierDriver(unittest.TestCase):
             self.assertFalse(selected & names)
             selected.update(names)
             total += count
-        self.assertEqual(total, 61)
-        self.assertEqual(len(selected), 61)
+        self.assertEqual(total, 80)
+        self.assertEqual(len(selected), 80)
 
 
 if __name__ == "__main__":

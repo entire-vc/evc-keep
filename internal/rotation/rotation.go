@@ -115,6 +115,9 @@ type Version struct {
 type Report struct {
 	Fingerprint string
 	Healthy     bool
+	// Absent is true when verification proved the carrier file or selector
+	// field does not exist on the host.
+	Absent bool
 }
 
 // Contract for every collaborator interface below: IDs and versions carry no

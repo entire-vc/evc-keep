@@ -25,24 +25,36 @@ root, work = map(Path, sys.argv[1:])
 import sys
 sys.path.insert(0, str(root / 'scripts/lib'))
 from mutation_edit import named_edit as mutation_edit
-D, A, N, M = 'internal/deployment', 'internal/api', 'internal/notify', 'internal/store/migrations/00028_rotate_audit_approval.sql'
+D, A, N, M = 'internal/deployment', 'internal/api', 'internal/notify', 'internal/store/migrations/00075_carrier_retire.sql'
 M18 = 'internal/store/migrations/00018_approvals.sql'
-# The approval trigger lives in 00028 (Up and Down both carry it); the
-# snippets below end in the Up-only column list so each target is unique.
-UPTAIL = "NEW.rotation_run_id) THEN\n        RAISE EXCEPTION 'approval request content is immutable';\n"
+# keep_approval_frozen() is replaced by every migration that adds approval
+# columns; the mutants must hit the last definition the schema applies, or a
+# later CREATE OR REPLACE heals them. That is 00075 now (Up and Down both carry
+# it); the snippets below end in the Up-only column list so each target is
+# unique. A newer migration that redefines the function must move M along.
+UPTAIL = "NEW.retire_request_id) THEN\n        RAISE EXCEPTION 'approval request content is immutable';\n"
 
 # (name, file, before, after, designated test, package)
 I = 'internal/identity'
+S = 'test/security'
+console_test = 'TestConsole2FA_TokenFileSelfApproval'
 mutations = [
+    ('console-decision-aal', A + '/console.go', '{"POST", "/console/approvals/{id}/decision", accessAAL2, c.decide}', '{"POST", "/console/approvals/{id}/decision", accessAAL1, c.decide}', console_test + '/a_token_only_cannot_decide', S),
     ('ttl', D + '/approval.go', '\tif expired {\n', '\tif false {\n', 'TestDecideAfterTTLIsRefused', D),
     ('self-approval', D + '/approval.go', 'if rtype == string(audit.ActorUser) && rid == in.ApproverID.String() {', 'if false {', 'TestDecideRefusesAgentAndSelf', D),
     ('agent-approver', D + '/approval.go', '\tif !in.ApproverIsUser {\n', '\tif false {\n', 'TestDecideRefusesAgentAndSelf', D),
     ('already-decided', D + '/approval.go', '\tif status != "requested" {\n', '\tif false {\n', 'TestDecideApproveCreatesExactlyTheShownJob', D),
     ('shown-hash', D + '/approval.go', '!equalHash(stored, shown) || ', '', 'TestApprovalBoundToHashTargetSwapRunsNothing', D),
     ('recomputed-hash', D + '/approval.go', ' || !equalHash(stored, recomputed[:])', ' || false && !equalHash(stored, recomputed[:])', 'TestApprovalBoundToHashTargetSwapRunsNothing', D),
+    ('exec-pair-aal', D + '/approval.go', 'if in.ApproverAAL != 2 {\n\t\t\treturn DecideResult{}, ErrDecisionAAL', 'if false {\n\t\t\treturn DecideResult{}, ErrDecisionAAL', 'TestExecWithSecretAAL2/AAL1', D),
+    ('exec-pair-console', D + '/approval.go', 'if in.DecisionVia != audit.ViaConsole {\n\t\t\treturn DecideResult{}, ErrDecisionChannel', 'if false {\n\t\t\treturn DecideResult{}, ErrDecisionChannel', 'TestExecWithSecretAAL2/non-console', D),
+    ('exec-pair-shown-target', D + '/approval.go', ' || !equalHash(expectedTarget[:], shownTarget)', ' || false && !equalHash(expectedTarget[:], shownTarget)', 'TestExecWithSecretAAL2/other_target', D),
+    ('exec-pair-submit-host', D + '/exec.go', 'if !r.versionPairAllowed(host, secret, lt) {', 'if false {', 'TestProductionExecPairAdmissionAndRecheck', D),
+    ('exec-pair-approval-host', D + '/approval.go', 'if !r.versionPairAllowed(host, secret, lt) {', 'if false {', 'TestProductionExecPairAdmissionAndRecheck', D),
+    ('exec-pair-production-opt-in', 'internal/registry/repo.go', 'return p.Production && known', 'return p.Enabled() && known', 'TestExecVersionPairPolicy', 'internal/registry'),
     ('policy-recheck', D + '/approval.go', 'true); perr != nil || secret.provider', 'true); false && perr != nil || secret.provider', 'TestDecideApproveRechecksPolicyAndHost', D),
     ('frozen-approval-status', M, UPTAIL + "    END IF;\n    IF OLD.status <> 'requested' THEN", UPTAIL + "    END IF;\n    IF FALSE THEN", 'TestApprovalRowIsFrozenAfterDecision', D),
-    ('frozen-approval-content', M, UPTAIL, "NEW.rotation_run_id) THEN\n        NULL;\n", 'TestApprovalContentIsImmutable', D),
+    ('frozen-approval-content', M, UPTAIL, "NEW.retire_request_id) THEN\n        NULL;\n", 'TestApprovalContentIsImmutable', D),
     ('frozen-deployment-request', M18, "RAISE EXCEPTION 'deployment request is immutable';", 'RETURN NEW;', 'TestApprovalBoundToHashTargetSwapRunsNothing', D),
     ('console-csrf', A + '/console.go', 'subtle.ConstantTimeCompare([]byte(got), []byte(s.CSRF)) == 1', 'subtle.ConstantTimeCompare([]byte(got), []byte(s.CSRF)) == 1 || true', 'TestConsoleDecisionNeedsCSRFAndSameOrigin', A),
     ('console-foreign-site', A + '/console.go', 'if site != "" && site != "same-origin" {', 'if false {', 'TestConsoleDecisionNeedsCSRFAndSameOrigin', A),
@@ -57,7 +69,33 @@ mutations = [
     ('console-httponly', A + '/console.go', 'Path: consolePath, HttpOnly: true, Secure: c.secure,\n\t\tSameSite: http.SameSiteStrictMode, MaxAge: int(', 'Path: consolePath, Secure: c.secure,\n\t\tSameSite: http.SameSiteStrictMode, MaxAge: int(', 'TestConsoleLoginCookieFlagsAndBadToken', A),
     ('console-reject-reason', A + '/console.go', '(decision == "reject" && reason == "")', 'false', 'TestConsoleDecisionPassesWhatWasShown', A),
     ('console-network-warning', A + '/console.go', 'v.NetWarning = networkWarning', 'v.NetWarning = ""', 'TestConsoleNetworkTemplateShowsDestinationsAndPinningWarning', A),
-    ('console-no-session-check', A + '/console.go', '\tif !ok {\n\t\thttp.Redirect(w, r, "/console/login", http.StatusSeeOther)', '\tif !ok && false {\n\t\thttp.Redirect(w, r, "/console/login", http.StatusSeeOther)', 'TestConsoleNeedsSession', A),
+    ('console-no-session-check', A + '/console.go', '\tif !ok {\n\t\tlogin := "/console/login"', '\tif !ok && false {\n\t\tlogin := "/console/login"', 'TestConsoleNeedsSession', A),
+    # An approval link goes through sign-in to its own card: the organization
+    # from the server's lookup, the return path from a canonical approval id
+    # only, the return cookie kept for the second step and spent at the end.
+    ('console-link-org-dropped', A + '/console.go', 'login += "?org=" + org.String()', '_ = org', 'TestConsoleApprovalLinkOpensSignInOfItsOrg', A),
+    ('console-link-org-from-request', A + '/console_return.go', 'org, err := c.orgs.ApprovalOrg(r.Context(), id)\n', 'org, err := c.orgs.ApprovalOrg(r.Context(), id)\n\tif q, qerr := uuid.Parse(r.URL.Query().Get("org")); qerr == nil {\n\t\torg = q\n\t}\n', 'TestConsoleApprovalLinkOpensSignInOfItsOrg', A),
+    ('console-link-org-request-fallback', A + '/console_return.go', 'if err != nil || org == uuid.Nil {\n\t\treturn uuid.Nil, uuid.Nil, false', 'if err != nil || org == uuid.Nil {\n\t\tif q, qerr := uuid.Parse(r.URL.Query().Get("org")); qerr == nil {\n\t\t\treturn id, q, true\n\t\t}\n\t\treturn uuid.Nil, uuid.Nil, false', 'TestConsoleApprovalLinkOpensSignInOfItsOrg', A),
+    ('console-link-any-route', A + '/console_return.go', 'if e.method+" "+e.pattern != consoleApprovalPage || c.orgs == nil {', 'if c.orgs == nil {', 'TestConsoleApprovalLinkUnknownIDAnswersAsBefore', A),
+    ('console-link-nil-org', A + '/console_return.go', 'if err != nil || org == uuid.Nil {', 'if err != nil {', 'TestConsoleApprovalOrgThroughWrappedService', A),
+    ('console-link-no-service', A + '/console_return.go', '|| c.orgs == nil {', '{', 'TestConsoleApprovalOrgThroughWrappedService', A),
+    ('console-link-forwarded', A + '/approvals_rotate.go', 'if lookup, ok := m.dep.(approvalOrgs); ok {', 'if lookup, ok := m.dep.(approvalOrgs); ok && false {', 'TestConsoleApprovalOrgThroughWrappedService', A),
+    ('console-return-canonical', A + '/console_return.go', 'if err != nil || id == uuid.Nil || id.String() != s {', 'if err != nil || id == uuid.Nil {', 'TestConsoleReturnCookieOnlyNamesAnApproval', A),
+    ('console-return-uuid-check', A + '/console_return.go', 'id, ok := canonicalID(value)\n\tif !ok {', 'id, ok := canonicalID(value)\n\t_ = ok\n\tif false {', 'TestConsoleReturnCookieOnlyNamesAnApproval', A),
+    ('console-return-guard-removed', A + '/console_return.go', 'return returnPath(ck.Value)', 'return ck.Value', 'TestConsoleReturnCookieOnlyNamesAnApproval', A),
+    ('console-return-not-spent', A + '/console_return.go', '\tc.returnCookie(w, "", -1)\n\treturn returnPath(', '\treturn returnPath(', 'TestConsoleApprovalLinkReturnsAfterSignIn', A),
+    ('console-return-spent-before-2fa', A + '/console.go', '\t\t\treturn consoleSecondStep\n', '\t\t\treturn consoleSecondStep + c.landing(w, r)[:0]\n', 'TestConsoleApprovalLinkReturnsAfterSignIn', A),
+    ('console-return-after-2fa', A + '/console_2fa.go', 'c.setSession(w, handle)\n\thttp.Redirect(w, r, c.landing(w, r), http.StatusSeeOther)', 'c.setSession(w, handle)\n\thttp.Redirect(w, r, "/console/approvals", http.StatusSeeOther)', 'TestConsoleApprovalLinkReturnsAfterSignIn', A),
+    ('console-return-gate-remembers', A + '/console_2fa.go', 'linked && org == s.Principal.OrgID {\n\t\t\tc.rememberReturn(w, id)', 'linked && org == s.Principal.OrgID {\n\t\t\t_ = id', 'TestConsoleApprovalLinkReturnsAfterSignIn', A),
+    ('console-return-gate-own-org', A + '/console_2fa.go', 'linked && org == s.Principal.OrgID {', 'linked && (org == s.Principal.OrgID || true) {', 'TestConsoleApprovalLinkUnknownIDAnswersAsBefore', A),
+    ('console-return-page-aal2', A + '/console_2fa.go', 'http.Redirect(w, r, c.landing(w, r), http.StatusSeeOther)\n\t\treturn\n\t}\n\tenrolled, _, err := c.factorState', 'http.Redirect(w, r, "/console/approvals", http.StatusSeeOther)\n\t\treturn\n\t}\n\tenrolled, _, err := c.factorState', 'TestConsoleReturnCookieAtFullAssurance', A),
+    ('console-return-form-aal2', A + '/console_2fa.go', 'http.Redirect(w, r, c.landing(w, r), http.StatusSeeOther)\n\t\treturn\n\t}\n\tcode := strings.TrimSpace', 'http.Redirect(w, r, "/console/approvals", http.StatusSeeOther)\n\t\treturn\n\t}\n\tcode := strings.TrimSpace', 'TestConsoleReturnCookieAtFullAssurance', A),
+    ('console-return-spent-unasked', A + '/console_return.go', 'ck, err := r.Cookie(consoleReturnCookie)\n\tif err != nil {', 'ck, err := r.Cookie(consoleReturnCookie)\n\tc.returnCookie(w, "", -1)\n\tif err != nil {', 'TestConsoleReturnCookieAtFullAssurance', A),
+    ('console-return-cookie-lax', A + '/console_return.go', 'SameSite: http.SameSiteLaxMode, MaxAge: maxAge})', 'SameSite: http.SameSiteStrictMode, MaxAge: maxAge})', 'TestConsoleApprovalLinkOpensSignInOfItsOrg', A),
+    ('console-return-logout', A + '/console.go', '\tc.returnCookie(w, "", -1)\n\thttp.Redirect(w, r, "/console/login", http.StatusSeeOther)', '\thttp.Redirect(w, r, "/console/login", http.StatusSeeOther)', 'TestConsoleLogoutSpendsTheReturnCookie', A),
+    ('approval-org-unknown', D + '/approval.go', 'if errors.Is(err, pgx.ErrNoRows) {\n\t\treturn uuid.Nil, ErrNotFound', 'if false {\n\t\treturn uuid.Nil, ErrNotFound', 'TestApprovalOrgResolvesItsOrganization', D),
+    ('approval-org-no-pool', D + '/approval.go', 'if r == nil || r.pool == nil {\n\t\treturn uuid.Nil, ErrUnavailable', 'if r == nil {\n\t\treturn uuid.Nil, ErrUnavailable', 'TestApprovalOrgResolvesItsOrganization', D),
+    ('approval-org-unavailable', D + '/approval.go', '\tif err != nil {\n\t\treturn uuid.Nil, ErrUnavailable\n\t}\n\treturn org, nil', '\tif err != nil {\n\t\treturn uuid.Nil, ErrNotFound\n\t}\n\treturn org, nil', 'TestApprovalOrgResolvesItsOrganization', D),
     ('notify-once', A + '/deployments.go', 'out.ApprovalID == uuid.Nil || !out.Created', 'out.ApprovalID == uuid.Nil', 'TestDeployments_ReplayAndNotifierFailureDoNotChangeTheAnswer', A),
     ('notify-control-chars', N + '/telegram.go', 'unicode.IsControl(r) || unicode.Is(unicode.Cf, r) || unicode.IsSpace(r) && r != \' \'', 'false && (unicode.IsControl(r) || unicode.Is(unicode.Cf, r) || unicode.IsSpace(r) && r != \' \')', 'TestHostileNameCannotBreakTheMessage', N),
     ('notify-link-chars', N + '/telegram.go', "if r == '.' || r == '/' || r == ':' || r == '@' {", 'if false {', 'TestHostileNameCannotBreakTheMessage', N),
@@ -79,14 +117,17 @@ bad = 0
 apply_only = os.environ.get('MUTATION_APPLY_ONLY') == '1'
 # Baseline first: with the schema missing every mutant is "red" for the wrong
 # reason, so mutants run only after the real code is green.
-# One go test per package, each with its own budget: on a slow runner with a
-# cold cache the four packages together outgrew a single -timeout.
+# One go test per package, each with its own budget. The focused console
+# criterion runs only after its seven named subtests are present and green.
 if not apply_only:
     failed = False
     ev = []
-    for pkg in ('./' + D, './' + A, './' + N, './internal/identity'):
+    baselines = [(pkg, []) for pkg in (D, A, N, I)]
+    baselines.append((S, ['-run=^' + console_test + '$']))
+    for package, selection in baselines:
+        pkg = './' + package
         try:
-            base = subprocess.run(['go', 'test', '-json', '-count=1', '-p', '1', '-timeout=300s', pkg],
+            base = subprocess.run(['go', 'test', '-json', '-count=1', '-p', '1', '-timeout=300s', *selection, pkg],
                                   cwd=work / 'tree', env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=420)
             out, code = base.stdout, base.returncode
         except subprocess.TimeoutExpired as exc:
@@ -98,7 +139,13 @@ if not apply_only:
                 ev.append(json.loads(line))
             except ValueError:
                 pass
-    if failed or any(e.get('Action') == 'skip' for e in ev):
+    expected_console = {console_test + '/' + name for name in (
+        'a_token_only_cannot_decide', 'b_required_factor_closed_enrollment',
+        'c_aal1_cannot_replace_enrolled_factor', 'd_totp_step_cannot_be_replayed',
+        'e_recovery_code_is_single_use', 'f_raise_replaces_handle',
+        'g_enrollment_seed_stays_out_of_host_and_plain_db')}
+    passed_console = {e.get('Test') for e in ev if e.get('Action') == 'pass'}
+    if failed or any(e.get('Action') == 'skip' for e in ev) or not expected_console <= passed_console:
         print('FAIL baseline: red or skipped on the real code')
         sys.path.insert(0, str(root / 'scripts'))
         from approvals_baseline_diagnostics import report
@@ -106,6 +153,9 @@ if not apply_only:
         print('FAIL: baseline is not green; mutant results would prove nothing, stopping before them')
         sys.exit(1)
     print('ok   baseline: green, nothing skipped')
+    for e in ev:
+        if e.get('Action') == 'pass' and str(e.get('Test', '')).startswith(console_test + '/'):
+            print('ok   baseline: ' + e['Test'])
 for name, rel, before, after, test, pkg in mutations:
     src = (root / rel).read_text()
     target = work / 'tree' / rel
@@ -125,6 +175,9 @@ for name, rel, before, after, test, pkg in mutations:
         except ValueError:
             pass
     designated = any(e.get('Test') == test and e.get('Action') == 'fail' for e in events)
+    if name == 'console-decision-aal':
+        witness = 'decision HTTP=303 status=approved; want HTTP=403 status=requested'
+        designated = designated and any(e.get('Test') == test and witness in e.get('Output', '') for e in events)
     skipped = any(e.get('Action') == 'skip' for e in events)
     built = any(e.get('Action') == 'build-fail' or '[build failed]' in str(e.get('Output', '')) or '[setup failed]' in str(e.get('Output', '')) for e in events)
     if run.returncode == 0 or not designated or skipped or built:
@@ -132,5 +185,7 @@ for name, rel, before, after, test, pkg in mutations:
         bad += 1
     else:
         print('ok   ' + name + ': ' + test + ' red', flush=True)
+        if name == 'console-decision-aal':
+            print('ok   witness: ' + witness, flush=True)
 sys.exit(1 if bad else 0)
 PY

@@ -31,7 +31,7 @@ import (
 var (
 	// ErrRunnerRejected is the one error [Repo.CheckActive] ever returns for
 	// a caller-facing failure — mirrors internal/enrolltoken.ErrTokenRejected:
-	// an unknown runner_id, a wrong org, a revoked runner and a stale
+	// an unknown runner_id, a wrong org or host, a revoked runner and a stale
 	// (already-rotated) certificate serial all look identical to the runner
 	// presenting the certificate, so the failure is never an oracle for
 	// which of those it was (card's red-run test #3).
@@ -83,6 +83,33 @@ type DeliveryTrust struct {
 }
 
 func (d DeliveryTrust) EligibleForProd() bool { return d.AttrsKnown && !d.UIDShared }
+
+// NonprodExecHost requires operator-attested attributes from enrollment.
+func NonprodExecHost(known, shared bool, labels map[string]string) bool {
+	environment := labels["environment"]
+	return known && !shared && labels["platform"] == "linux" && (environment == "development" || environment == "staging")
+}
+
+// ExecVersionPairPolicy is the server opt-in for pairs. The zero value closes
+// both modes. Production opt-in also enables the nonproduction contract.
+type ExecVersionPairPolicy struct {
+	Production bool
+	Nonprod    bool
+}
+
+func (p ExecVersionPairPolicy) Enabled() bool { return p.Production || p.Nonprod }
+
+// Allows matches the secret class to the runner's enrolled host attributes.
+func (p ExecVersionPairPolicy) Allows(class string, known, shared bool, labels map[string]string) bool {
+	switch class {
+	case "prod":
+		return p.Production && known && !shared && labels["platform"] == "linux" && labels["environment"] == "production"
+	case "dev":
+		return p.Enabled() && NonprodExecHost(known, shared, labels)
+	default:
+		return false
+	}
+}
 
 // Repo is runner-registry storage: a thin layer over the runners table.
 type Repo struct {
@@ -195,18 +222,18 @@ func scanDeliveryTrust(row pgx.Row) (DeliveryTrust, error) {
 	return d, nil
 }
 
-// CheckActive reports whether (orgID, runnerID) names a runner that is not
-// revoked and whose current certificate serial matches certSerial — the
+// CheckActive reports whether (orgID, runnerID, host) names a runner that is
+// not revoked and whose current certificate serial matches certSerial — the
 // check internal/mtls.RequireMTLS makes on every mTLS request, after
 // the certificate has already verified against the org's CA. Any mismatch
-// (unknown runner, wrong org, revoked, stale serial from a certificate
+// (unknown runner, wrong org or host, revoked, stale serial from a certificate
 // issued before the last renewal) returns the single [ErrRunnerRejected].
-func (r *Repo) CheckActive(ctx context.Context, orgID, runnerID uuid.UUID, certSerial string) error {
+func (r *Repo) CheckActive(ctx context.Context, orgID, runnerID uuid.UUID, host, certSerial string) error {
 	var revoked bool
 	var serial string
 	err := r.db.QueryRow(ctx,
-		`SELECT revoked_at IS NOT NULL, cert_serial FROM runners WHERE id = $1 AND org_id = $2`,
-		runnerID, orgID).Scan(&revoked, &serial)
+		`SELECT revoked_at IS NOT NULL, cert_serial FROM runners WHERE id = $1 AND org_id = $2 AND host = $3`,
+		runnerID, orgID, host).Scan(&revoked, &serial)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrRunnerRejected

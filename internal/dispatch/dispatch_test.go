@@ -446,3 +446,60 @@ INSERT INTO deployment_jobs SELECT (jsonb_populate_record(NULL::deployment_jobs,
 		t.Fatal("expired peer acknowledged result")
 	}
 }
+
+func TestMaterialWritesAuditWithoutResult(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	signed, ok, err := f.service.Poll(ctx, f.peer)
+	if err != nil || !ok {
+		t.Fatal("claim job")
+	}
+	job, err := runnerproto.DecodeJob(signed.Payload)
+	if err != nil {
+		t.Fatal("decode job")
+	}
+	if _, err := f.service.Material(ctx, f.peer, f.jobID); err != nil {
+		t.Fatalf("issue material: %v", err)
+	}
+	var count int
+	var actorType, actorID, secretVersion, status, reason string
+	err = f.pool.QueryRow(ctx, `SELECT count(*),
+		COALESCE(max(actor_type), ''), COALESCE(max(actor_id), ''),
+		COALESCE(max(secret_version), ''), COALESCE(max(result_status), ''),
+		COALESCE(max(intent_reason), '')
+		FROM audit_records WHERE org_id=$1 AND action='secret.material_issued'`,
+		f.peer.OrgID).Scan(&count, &actorType, &actorID, &secretVersion, &status, &reason)
+	if err != nil {
+		t.Fatalf("query audit_records: %v", err)
+	}
+	if count != 1 || actorType != string(audit.ActorRunner) || actorID != f.peer.RunnerID.String() ||
+		secretVersion != job.ExpectedVersion || status != string(audit.StatusOK) || reason != "job="+job.JobID {
+		t.Fatalf("unexpected secret.material_issued row: count=%d actor=(%s,%s) ver=%q status=%q reason=%q",
+			count, actorType, actorID, secretVersion, status, reason)
+	}
+}
+
+func TestMaterialAuditFailureRollsBackWithoutLeak(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	if _, ok, err := f.service.Poll(ctx, f.peer); err != nil || !ok {
+		t.Fatal("claim job")
+	}
+	c := canary.New()
+	f.service.journal = failingJournal{TransactionalJournaler: audit.NewJournal(f.pool), err: errors.New(c.Value(1))}
+	if _, err := f.service.Material(ctx, f.peer, f.jobID); !errors.Is(err, ErrUnavailable) || c.In(err.Error()) {
+		t.Fatalf("audit failure returned %v, want ErrUnavailable without canary", err)
+	}
+	var noIssuedAt bool
+	if err := f.pool.QueryRow(ctx, `SELECT material_issued_at IS NULL FROM deployment_jobs WHERE id=$1`, f.jobID).Scan(&noIssuedAt); err != nil || !noIssuedAt {
+		t.Fatal("material_issued_at persisted despite audit failure")
+	}
+	var auditCount int
+	if err := f.pool.QueryRow(ctx, `SELECT count(*) FROM audit_records WHERE org_id=$1 AND action='secret.material_issued'`, f.peer.OrgID).Scan(&auditCount); err != nil || auditCount != 0 {
+		t.Fatalf("unexpected audit record count %d after rollback", auditCount)
+	}
+	f.service.journal = audit.NewJournal(f.pool)
+	if _, err := f.service.Material(ctx, f.peer, f.jobID); err != nil {
+		t.Fatalf("retry after audit rollback failed: %v", err)
+	}
+}

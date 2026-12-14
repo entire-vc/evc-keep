@@ -136,7 +136,9 @@ openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 
 ```
 
 The server reads only its environment. The file is written with `printf` and
-`echo`, so the password is never printed.
+`echo`, so the password is never printed. `KEEP_BEHIND_TLS_PROXY=1` opts in to
+serving the API on the loopback plain-HTTP listener for this local walkthrough;
+by default `KEEP_HTTP_ADDR` serves only `/healthz`, `/readyz` and `/version`.
 
 <!-- quickstart: server-env -->
 ```sh
@@ -145,6 +147,7 @@ The server reads only its environment. The file is written with `printf` and
   printf 'KEEP_DATABASE_URL="postgres://keep:%s@%s:5432/keep?sslmode=disable"\n' "$(cat "$QS/db.pw")" "$PGHOST"
   echo "KEEP_ROOT_KEY_FILE=$QS/root.key"
   echo "KEEP_HTTP_ADDR=127.0.0.1:8080"
+  echo "KEEP_BEHIND_TLS_PROXY=1"
   echo "KEEP_RUNNER_ADDR=127.0.0.1:8443"
   echo "KEEP_PUBLIC_URL=http://127.0.0.1:8080"
   echo "KEEP_SERVER_TLS_CERT_FILE=$QS/listener.pem"

@@ -94,6 +94,10 @@ const (
 	// new version everywhere but the old key still alive: the revoke is
 	// pending and is retried with the same run id.
 	ClassRevokePending Class = "revoke_pending"
+	// ClassApprovalRequired is returned when an action on a prod secret waits
+	// for a second human admin: the frozen request is stored, and the caller
+	// retries with the same request id once it is approved.
+	ClassApprovalRequired Class = "approval_required"
 	// ClassProviderRefInUse is returned when a create is refused because
 	// another secret in the same store, active or disabled, already uses the
 	// provider reference: two catalog rows with one locator in one store would share
@@ -110,7 +114,7 @@ func Classes() []Class {
 		ClassInternal, ClassInvalidArgument, ClassNotReady, ClassUnauthenticated,
 		ClassNotFound, ClassSecretNotFound, ClassOverrideLocked, ClassNoStoreBound,
 		ClassAmbiguousContext, ClassAlreadyExists, ClassPermissionDenied, ClassRateLimited, ClassPayloadTooLarge,
-		ClassMetadataNotApproved, ClassDeploymentNotConfirmed, ClassRevokePending, ClassProviderRefInUse,
+		ClassMetadataNotApproved, ClassDeploymentNotConfirmed, ClassRevokePending, ClassProviderRefInUse, ClassApprovalRequired,
 	}
 }
 

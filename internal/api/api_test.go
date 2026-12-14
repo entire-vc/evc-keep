@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -184,9 +185,8 @@ func TestRequestIDCanaryStaysInItsOwnChannel(t *testing.T) {
 // "pkg.f(0xc000123456, 0x1a)", and those can be real values, not just
 // pointers — a canary embedded in a string argument would already be
 // caught above, but an int or pointer-shaped argument value would not be.
-// "0x" is the fixed signature every one of those raw words shares (and
-// also the PC offset on each frame's file:line row), so its absence from
-// the logged "stack" field is the general-case check.
+// The logged call sites must have elided arguments, and their source rows
+// must end at the line number. Source paths themselves can contain "0x".
 func TestPanicRecoveryDoesNotLeakCanary(t *testing.T) {
 	c := canary.New()
 	var buf bytes.Buffer
@@ -224,8 +224,48 @@ func TestPanicRecoveryDoesNotLeakCanary(t *testing.T) {
 	if logLine.Stack == "" {
 		t.Fatal("panic log line is missing its \"stack\" field")
 	}
-	if strings.Contains(logLine.Stack, "0x") {
-		t.Errorf("logged stack retains a raw argument/PC value (contains %q): %s", "0x", logLine.Stack)
+	if err := checkPanicStack(logLine.Stack); err != nil {
+		t.Error(err)
+	}
+}
+
+var stackSourceLineEnd = regexp.MustCompile(`:[0-9]+$`)
+
+func checkPanicStack(stack string) error {
+	for i, line := range strings.Split(stack, "\n") {
+		switch {
+		case strings.HasPrefix(line, "\t"):
+			if !stackSourceLineEnd.MatchString(line) {
+				return fmt.Errorf("logged stack line %d does not end at the source line number", i+1)
+			}
+		case strings.HasPrefix(line, "created by "):
+			// Creator lines contain a function name without a call's arguments.
+		case strings.Contains(line, "(") && !strings.HasSuffix(line, "(...)"):
+			return fmt.Errorf("logged stack line %d retains call arguments", i+1)
+		}
+	}
+	return nil
+}
+
+func TestCheckPanicStack(t *testing.T) {
+	const header = "goroutine 1 [running]:\n"
+	const call = "example.(*Handler).ServeHTTP(...)\n"
+	const source = "\t/tmp/keep-check.0x/app.go:27"
+	for _, tc := range []struct {
+		name    string
+		stack   string
+		wantErr bool
+	}{
+		{"hex marker in source path", header + call + source + "\n", false},
+		{"raw argument", header + "example.(*Handler).ServeHTTP(0x1)\n" + source + "\n", true},
+		{"program counter offset", header + call + source + " +0x2\n", true},
+		{"goroutine creator", header + call + source + "\ncreated by example.(*Handler).start in goroutine 2\n" + source + "\n", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := checkPanicStack(tc.stack); (err != nil) != tc.wantErr {
+				t.Errorf("checkPanicStack error = %v, want error: %t", err, tc.wantErr)
+			}
+		})
 	}
 }
 

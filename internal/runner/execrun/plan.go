@@ -29,9 +29,10 @@ type Plan struct {
 	Bin  string
 	Args []string
 	// SecretEnv are the names the value is placed under.
-	SecretEnv []string
-	Mode      execpolicy.NetMode
-	Dests     []execpolicy.Destination
+	SecretEnv   []string
+	Mode        execpolicy.NetMode
+	Dests       []execpolicy.Destination
+	versionPair bool
 }
 
 // Prepare decides whether this host runs j and how. It works only from the
@@ -50,6 +51,9 @@ func Prepare(j runnerproto.Job, p runnerproto.HostPolicy) (Plan, error) {
 	}
 	if execpolicy.Digest(tpl) != j.Exec.Digest {
 		return Plan{}, denied("template digest differs from the host's copy")
+	}
+	if j.Exec.HasVersionPair() && (p.UIDShared || !runnerproto.IsVersionPairTemplate(tpl)) {
+		return Plan{}, denied("version pair needs a dedicated UID and an offline template with one fixed environment variable")
 	}
 	// runnerproto.Check has validated the whole policy, so the template has
 	// passed execpolicy.Validate. Exactly the declared parameters: an extra
@@ -74,12 +78,13 @@ func Prepare(j runnerproto.Job, p runnerproto.HostPolicy) (Plan, error) {
 		return Plan{}, fmt.Errorf("%w: resolved binary: %w", ErrDenied, err)
 	}
 	return Plan{
-		TemplateID: j.Exec.TemplateID,
-		Bin:        real,
-		Args:       argv[1:],
-		SecretEnv:  append([]string(nil), tpl.SecretEnv...),
-		Mode:       tpl.Network.Mode,
-		Dests:      append([]execpolicy.Destination(nil), tpl.Network.Destinations...),
+		TemplateID:  j.Exec.TemplateID,
+		versionPair: j.Exec.HasVersionPair(),
+		Bin:         real,
+		Args:        argv[1:],
+		SecretEnv:   append([]string(nil), tpl.SecretEnv...),
+		Mode:        tpl.Network.Mode,
+		Dests:       append([]execpolicy.Destination(nil), tpl.Network.Destinations...),
 	}, nil
 }
 

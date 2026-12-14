@@ -3,7 +3,9 @@ package mtls
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
 	"crypto/ed25519"
+	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
@@ -156,15 +158,16 @@ func TestRequireMTLS_CAErrorNeverLeaks(t *testing.T) {
 }
 
 type fakeRunners struct {
+	host   string
 	reject bool
 	err    error
 }
 
-func (f fakeRunners) CheckActive(_ context.Context, _, _ uuid.UUID, _ string) error {
+func (f fakeRunners) CheckActive(_ context.Context, _, _ uuid.UUID, host, _ string) error {
 	if f.err != nil {
 		return f.err
 	}
-	if f.reject {
+	if f.reject || (f.host != "" && host != f.host) {
 		return errFakeRejected
 	}
 	return nil
@@ -286,7 +289,7 @@ func TestRequireMTLS_ValidCertificateAttachesPrincipalFromCertOnly(t *testing.T)
 	leaf := ca.issueLeaf(t, org, runner, "runner-1.example.test", 42)
 
 	handler, captured := newCapturingHandler(t)
-	mw := RequireMTLS(fakeCA{org: ca.certDER}, fakeRunners{}, nil)
+	mw := RequireMTLS(fakeCA{org: ca.certDER}, fakeRunners{host: "runner-1.example.test"}, nil)
 
 	req := withPeerCert(httptest.NewRequest(http.MethodPost, "/runners/renew", nil), leaf)
 	rec := httptest.NewRecorder()
@@ -546,5 +549,43 @@ func TestRequireMTLS_RejectsExpiredCertificate(t *testing.T) {
 				t.Fatal("valid client certificate rejected")
 			}
 		})
+	}
+}
+
+func TestRequireMTLSRejectsNonEd25519Leaf(t *testing.T) {
+	org, runnerID := uuid.New(), uuid.New()
+	ca := newTestCA(t, org)
+	valid := ca.issueLeaf(t, org, runnerID, "runner.example.test", 42)
+	ecdsaKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal("generate non-Ed25519 key")
+	}
+	der, err := x509.CreateCertificate(rand.Reader, valid, ca.cert, &ecdsaKey.PublicKey, ca.priv)
+	if err != nil {
+		t.Fatal("sign non-Ed25519 leaf using the organization CA")
+	}
+	invalid, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal("parse signed leaf")
+	}
+	roots := x509.NewCertPool()
+	roots.AddCert(ca.cert)
+	if _, err := invalid.Verify(x509.VerifyOptions{Roots: roots, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}}); err != nil {
+		t.Fatal("non-Ed25519 leaf must otherwise pass CA and ClientAuth checks")
+	}
+
+	mw := RequireMTLS(fakeCA{org: ca.certDER}, fakeRunners{}, nil)
+	for _, tc := range []struct {
+		leaf *x509.Certificate
+		want int
+	}{{valid, http.StatusOK}, {invalid, http.StatusUnauthorized}} {
+		rec := httptest.NewRecorder()
+		req := withPeerCert(httptest.NewRequest(http.MethodGet, "/runners/jobs/next", nil), tc.leaf)
+		mw(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		})).ServeHTTP(rec, req)
+		if rec.Code != tc.want {
+			t.Errorf("%s client key returned %d, want %d", tc.leaf.PublicKeyAlgorithm, rec.Code, tc.want)
+		}
 	}
 }

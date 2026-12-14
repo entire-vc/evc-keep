@@ -12,13 +12,18 @@ cd "$(dirname "$0")/.."
 
 # script-suffix : space-separated path prefixes whose change selects it
 table='
+bb-device-connect: internal/api
+bb-device: internal/api internal/identity internal/store
+bb-profile: internal/api internal/identity internal/catalog internal/audit internal/deployment internal/store/migrations
 audit: internal/audit cmd/keep-server internal/obs internal/store/migrations
 builtin: internal/builtin
 deployment: internal/deployment internal/store/migrations/00016_deployment.sql
 carrier-verify: internal/deployment internal/dispatch internal/api internal/audit internal/store/migrations/00022_carrier_verify.sql test/security
 approvals: internal/deployment internal/identity internal/notify internal/api internal/audit internal/store/migrations/00018_approvals.sql cmd/keep-server
+bb-decision: api/openapi.yaml internal/deployment internal/meshgate pkg/gatecard internal/api internal/store/migrations/00086_bb_decisions.sql cmd/keep-server/app plugins/mesh
 carriers: internal/carriers internal/store/migrations
 rotation: internal/rotation internal/store/migrations
+rotation-history: internal/api internal/rotation
 rotate-audit: internal/rotation internal/api internal/audit internal/store/migrations
 rotation-wiring: cmd/keep-server internal/rotation internal/intake internal/api internal/store/migrations internal/deployment/verify.go
 mesh-plugin: plugins/mesh pkg/rotation cmd/keep-server/app internal/config pkg/provider
@@ -38,6 +43,7 @@ resolve-callers: scripts/check-resolve-callers.sh internal/api cmd/keep-server i
 mesh: cmd/keep-server internal/api internal/meshext internal/builtin pkg/fingerprint internal/store/migrations mesh-extension.json mesh-extension.keep-rotator.json
 mesh-ui: internal/api cmd/keep-server internal/meshext
 mesh-ui-browser: internal/api cmd/keep-server internal/meshext internal/testutil/meshfake
+console-login-browser: internal/api
 meshgate: internal/meshgate pkg/gatecard internal/deployment internal/api cmd/keep-server plugins/mesh internal/store/migrations
 loop: internal/runner/loop internal/builtin/delivery.go cmd/keep-runner pkg/runnerproto
 execpolicy: pkg/execpolicy
@@ -47,6 +53,7 @@ transfer: internal/builtin internal/transfercarrier
 transfer-profile: internal/scopedtransfer internal/transferverify internal/store cmd/keep-server/app
 health: internal/runner/health
 console-exec-predicate: internal/api/console
+oidc: internal/identity/oidc cmd/keep-server
 identity: internal/identity internal/obs internal/reqid internal/tokenshape
 identity-attack: internal/identity internal/obs internal/testutil/canary test/security
 intake-browser: internal/builtin
@@ -62,6 +69,7 @@ pgscratch: internal/testutil/pgscratch test/security
 upgrade-rollback: docs/deploy.md scripts/check-upgrade-rollback.sh cmd/keep-server/app
 runnerproto: pkg/runnerproto
 runner-enroll: internal/builtin internal/registry internal/enrolltoken internal/runner internal/mtls internal/api internal/config internal/store cmd/keep-server cmd/keep-runner cmd/keep/
+runner-metadata: internal/api
 sealer: internal/builtin/sealer
 targets: internal/targets pkg/runnerproto
 tenancy: internal/tenancy internal/catalog internal/identity

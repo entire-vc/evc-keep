@@ -85,8 +85,12 @@ func TestSignInLinksTheMeshUser(t *testing.T) {
 		t.Fatalf("links after first sign-in = %d, want 1", n)
 	}
 	var linked uuid.UUID
+	ref, err := ExternalRef(f.mesh.URL(), sub)
+	if err != nil {
+		t.Fatal("the test installation has no valid subject reference")
+	}
 	if err := f.pool.QueryRow(f.ctx, `SELECT l.user_id FROM mesh_user_links l JOIN users u ON u.id=l.user_id AND u.org_id=l.org_id
-	 WHERE l.workspace_id=$1 AND l.mesh_user_id=$2 AND l.org_id=$3 AND u.external_ref=$4`, f.ws, sub, f.org, ExternalRef(f.mesh.URL(), sub)).Scan(&linked); err != nil {
+	 WHERE l.workspace_id=$1 AND l.mesh_user_id=$2 AND l.org_id=$3 AND u.external_ref=$4`, f.ws, sub, f.org, ref).Scan(&linked); err != nil {
 		t.Fatal("the link does not name the user the sign-in created")
 	}
 	if err := f.signIn(sub); err != nil {

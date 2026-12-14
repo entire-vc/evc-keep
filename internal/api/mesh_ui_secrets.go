@@ -553,14 +553,12 @@ func runState(rs RunSummary) uiState {
 
 // secretPage serves GET /mesh/ui/secrets/{id}.
 func (u *meshUI) secretPage(w http.ResponseWriter, r *http.Request) {
-	s, origins, ok, err := u.sessions(r)
-	if err != nil {
-		meshUIHeaders(w, nil)
-		u.unavailable(w, http.StatusServiceUnavailable, nil)
+	s, origins, ok, handled := u.sessionWithLimit(w, r)
+	if handled {
 		return
 	}
 	if !ok {
-		u.signedOut(w, r, "")
+		u.signedOut(w, r, false)
 		return
 	}
 	meshUIHeaders(w, origins)

@@ -68,7 +68,7 @@ func (t *toolbox) list() []tool {
 			InputSchema: schema([]string{"secret"}, map[string]any{
 				"secret": str("secret name"), "ttl": str("link lifetime, e.g. 30m, at most 24h"),
 				"workspace_id": str("workspace context"), "project_id": str("project context")})},
-		{Name: "deploy", Description: "Ask a runner to lay the secret into a target on its host. Returns the result, a pending state, or an approval link for a human.",
+		{Name: "deploy", Description: "Ask a runner to lay the secret into a target on its host. Returns the result, a pending state, or not_ready with the next step and any human approval link.",
 			InputSchema: schema([]string{"secret", "runner_id", "target"}, map[string]any{
 				"secret": str("secret name"), "runner_id": str("runner id"),
 				"target": schema([]string{"path", "uid", "gid"}, map[string]any{
@@ -122,6 +122,10 @@ func (t *toolbox) call(ctx context.Context, name string, raw json.RawMessage) (r
 		return nil, false
 	}
 	if err != nil {
+		var refusal *deployNotReady
+		if errors.As(err, &refusal) {
+			return answer(refusal, true), true
+		}
 		return answer(errorAnswer(err), true), true
 	}
 	return answer(out, false), true
@@ -339,7 +343,8 @@ func (t *toolbox) registerCarrier(ctx context.Context, raw json.RawMessage) (any
 	}
 	var out Carrier
 	if status != http.StatusCreated || decodeStrict(body, &out) != nil || out.ID == "" || out.SecretID != a.SecretID || out.Status == "" ||
-		(out.RunnerID != "" && !canonicalUUID(out.RunnerID)) {
+		(out.RunnerID != "" && !canonicalUUID(out.RunnerID)) ||
+		!plain(out.Target.Kind, 32) || !plain(out.Target.Path, 4096) || !validCarrierTargetField(out.Target) {
 		return nil, errUnexpectedShape
 	}
 	return out, nil
@@ -385,13 +390,9 @@ func (t *toolbox) deploy(ctx context.Context, raw json.RawMessage) (any, error) 
 	if tg.Mode == "" {
 		tg.Mode = "0600"
 	}
-	status, body, err := t.b.do(ctx, http.MethodPost, "/v1/deployments", map[string]any{
+	status, res, hint, err := t.requestDeploy(ctx, http.MethodPost, "/v1/deployments", map[string]any{
 		"secret": a.Secret, "runner_id": a.RunnerID, "workspace_id": a.WorkspaceID, "project_id": a.ProjectID,
 		"request_id": a.RequestID, "target": tg})
-	if err != nil {
-		return nil, err
-	}
-	res, err := decodeDeploy(status, body)
 	if err != nil {
 		return nil, err
 	}
@@ -402,15 +403,55 @@ func (t *toolbox) deploy(ctx context.Context, raw json.RawMessage) (any, error) 
 			return nil, ctx.Err()
 		case <-time.After(pollEvery):
 		}
-		status, body, err = t.b.do(ctx, http.MethodGet, "/v1/deployments/"+url.PathEscape(res.RequestID), nil)
+		status, res, hint, err = t.requestDeploy(ctx, http.MethodGet, "/v1/deployments/"+url.PathEscape(res.RequestID), nil)
 		if err != nil {
 			return nil, err
 		}
-		if res, err = decodeDeploy(status, body); err != nil {
-			return nil, err
+	}
+	if status == http.StatusAccepted && res.Approval != nil && res.Approval.Status == "requested" {
+		reason := "aal2_approval_pending"
+		message := "Ask an authorized human to approve this request at AAL2, then retry with the same request ID."
+		if hint == apperr.DeployPolicyRuleMissing {
+			reason = apperr.DeployPolicyRuleMissing
+			message = "Ask an administrator for a matching rule for future deployments. This request is waiting for human approval at AAL2."
 		}
+		return deployNotReady{ErrorClass: string(apperr.ClassNotReady), Reason: reason, Message: message, RequestID: res.RequestID, Approval: res.Approval}, nil
 	}
 	return res, nil
+}
+
+func (t *toolbox) requestDeploy(ctx context.Context, method, path string, input any) (int, DeployResult, string, error) {
+	status, body, headers, err := t.b.doWithHeaders(ctx, method, path, input)
+	hint := headers.Get(apperr.DeployReadinessHeader)
+	if err != nil {
+		var ae *apiError
+		if errors.As(err, &ae) {
+			var reason, message string
+			switch {
+			case hint == apperr.DeployRunnerUnavailable && ae.Status == http.StatusNotFound && ae.ErrorClass == string(apperr.ClassNotFound):
+				reason = apperr.DeployRunnerUnavailable
+				message = "Ask an administrator to enroll a delivery-capable runner in this organization, or use an eligible runner ID."
+			case hint == apperr.DeployPolicyDenied && ae.Status == http.StatusForbidden && ae.ErrorClass == string(apperr.ClassPermissionDenied):
+				reason = apperr.DeployPolicyDenied
+				message = "Ask an administrator to check deployment policy and select a runner and target eligible for this secret."
+			}
+			if reason != "" {
+				return 0, DeployResult{}, "", &deployNotReady{
+					ErrorClass: string(apperr.ClassNotReady), Reason: reason, Message: message, RequestID: errorAnswer(ae).RequestID,
+				}
+			}
+		}
+		return 0, DeployResult{}, "", err
+	}
+	res, err := decodeDeploy(status, body)
+	if err == nil && res.Approval != nil {
+		// The API's URL may carry text outside the closed reply contract.
+		// Build the console link from configuration and the validated UUID.
+		id, _ := uuid.Parse(res.Approval.ID)
+		res.Approval.ID = id.String()
+		res.Approval.URL = t.b.origin + "/console/approvals/" + res.Approval.ID
+	}
+	return status, res, hint, err
 }
 
 // healthStatus is runnerproto.HealthStatus, the closed list a healthcheck may report.
@@ -469,6 +510,17 @@ func (t *toolbox) verifyCarriers(ctx context.Context, raw json.RawMessage) (any,
 	return res, nil
 }
 
+// validCarrierTargetField enforces the carrierTargetDTO contract: yaml-scalar
+// requires a valid runnerproto yaml-scalar field (ASCII dotted key/selector,
+// at most 256 bytes); every other kind keeps the closed legacy target shape
+// without a field.
+func validCarrierTargetField(tg CarrierTarget) bool {
+	if tg.Kind == string(runnerproto.TargetYAMLScalar) {
+		return (runnerproto.Target{Kind: runnerproto.TargetYAMLScalar, Path: "/yaml", Field: tg.Field, Mode: 0o600}).Validate() == nil
+	}
+	return tg.Field == ""
+}
+
 // decodeCarrierVerify reads a verification into its closed object. A reply
 // with a field outside the list, a status outside the closed set or a text of
 // the wrong shape is refused whole.
@@ -482,7 +534,7 @@ func decodeCarrierVerify(body []byte) (CarrierVerifyResult, error) {
 	}
 	for _, c := range r.Carriers {
 		if !validUUID(c.ID) || (c.RunnerID != "" && !validUUID(c.RunnerID)) || !plain(c.Host, 253) ||
-			!plain(c.Target.Kind, 32) || !plain(c.Target.Path, 4096) || !carrierStatus[c.Status] ||
+			!plain(c.Target.Kind, 32) || !plain(c.Target.Path, 4096) || !validCarrierTargetField(c.Target) || !carrierStatus[c.Status] ||
 			(c.ErrorClass != "" && !runnerproto.ErrorClass(c.ErrorClass).Valid()) {
 			return CarrierVerifyResult{}, errUnexpectedShape
 		}

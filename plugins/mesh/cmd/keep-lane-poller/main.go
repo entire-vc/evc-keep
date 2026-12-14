@@ -11,6 +11,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"os/signal"
@@ -34,12 +35,9 @@ func run(log *slog.Logger) error {
 	if file == "" {
 		return fmt.Errorf("KEEP_POLLER_TOKEN_FILE is not set")
 	}
-	if err := checkTokenFile(file); err != nil {
-		return err
-	}
-	raw, err := os.ReadFile(file) //nolint:gosec // operator-set path to the token file
+	raw, err := readTokenFile(file)
 	if err != nil {
-		return fmt.Errorf("token file: %w", err)
+		return err
 	}
 	token, err := tokenOf(string(raw))
 	if err != nil {
@@ -88,15 +86,40 @@ func tokenOf(content string) (string, error) {
 	return "", fmt.Errorf("token file must be a single KEEP_POLLER_TOKEN=<token> line or the bare token")
 }
 
+const maxTokenFile = 4096
+
+// readTokenFile opens file without following symlinks or blocking on special
+// files, verifies it is a regular file unreadable by group/others, and reads at
+// most maxTokenFile bytes in a single open+fstat step.
+func readTokenFile(file string) ([]byte, error) {
+	f, err := os.OpenFile(file, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0) //nolint:gosec // G304: operator-set path to the token file
+	if err != nil {
+		return nil, fmt.Errorf("token file: %w", err)
+	}
+	defer func() { _ = f.Close() }()
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("token file: %w", err)
+	}
+	if !fi.Mode().IsRegular() {
+		return nil, fmt.Errorf("token file must be a regular file")
+	}
+	if fi.Mode().Perm()&^0o600 != 0 {
+		return nil, fmt.Errorf("token file must be mode 600")
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, maxTokenFile+1))
+	if err != nil {
+		return nil, fmt.Errorf("token file: %w", err)
+	}
+	if len(raw) > maxTokenFile {
+		return nil, fmt.Errorf("token file is too large")
+	}
+	return raw, nil
+}
+
 // checkTokenFile refuses a token file that anyone but its owner can read or
 // that carries bits beyond owner read/write (0600 or 0400 pass).
 func checkTokenFile(file string) error {
-	fi, err := os.Stat(file) //nolint:gosec // operator-set path to the token file
-	if err != nil {
-		return fmt.Errorf("token file: %w", err)
-	}
-	if fi.Mode().Perm()&^0o600 != 0 {
-		return fmt.Errorf("token file must be mode 600")
-	}
-	return nil
+	_, err := readTokenFile(file)
+	return err
 }

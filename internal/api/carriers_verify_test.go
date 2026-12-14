@@ -211,7 +211,7 @@ func TestCarrierVerifyWrite_ClassNeverCarriesText(t *testing.T) {
 		rep := deployment.VerifyReport{Version: "7", Items: []deployment.VerifyItem{
 			{CarrierID: uuid.New(), Host: "h1", TargetKind: runnerproto.TargetFile, TargetPath: "/srv/a", State: deployment.VerifyFailed, ErrorClass: runnerproto.ErrorClass(class)}}}
 		rec := httptest.NewRecorder()
-		(&carrierVerifyRoutes{}).write(rec, "vr-1", rep)
+		(&carrierVerifyRoutes{}).write(rec, "vr-1", rep, "")
 		if c.In(rec.Body.String()) {
 			t.Fatalf("canary reached the answer through class %q", class)
 		}

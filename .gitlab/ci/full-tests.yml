@@ -168,3 +168,38 @@ intake-browser:
     # The Mesh screen in a real browser, framed from another origin. The proof it
     # can fail (check-mesh-ui-browser-mutations.sh) runs in intake-browser-mutations.
     - go test -race -tags mesh_ui_browser -timeout 240s -count=1 -run '^TestMeshUIBrowser(Scenario|RotationRun|YAMLAdoption)$' ./cmd/keep-server/app
+    # The console sign-in in a real browser against an IdP on another origin,
+    # under the console CSP. Its proof it can fail is in the same mutation script.
+    - go test -race -tags console_browser -timeout 240s -count=1 -v -run '^TestConsoleLoginBrowser$' ./internal/api
+
+# Device connection uses its own disposable database and browser profile.
+bb-device-connect-browser:
+  extends: .go-module-cache-bookworm
+  tags: [keep-intake]
+  rules:
+    - when: on_success
+  stage: test
+  timeout: 30m
+  resource_group: keep-bb-device-connect-browser
+  image: "$CI_REGISTRY_IMAGE/ci/intake-browser@sha256:b7f19981fd754b2dcfaf09b0ee5cdaa4b6cfbebd1233571c082676a9aee65c66"
+  services:
+    - name: postgres:17
+      alias: postgres
+      command: ["-c", "fsync=off", "-c", "synchronous_commit=off", "-c", "full_page_writes=off"]
+  variables:
+    KEEP_CHROMIUM_PROFILE_ROOT: /run/keep-chromium-profile
+    KEEP_CONNECT_SCREENSHOTS: $CI_PROJECT_DIR/bb-device-connect-screenshots
+    POSTGRES_DB: keep
+    POSTGRES_USER: keep
+    POSTGRES_PASSWORD: keep
+    KEEP_DATABASE_URL: "postgres://keep:keep@postgres:5432/keep?sslmode=disable&connect_timeout=5" # pragma: allowlist secret -- disposable CI database
+  before_script:
+    - test "$(node --version)" = v22.22.3
+    - go version && chromium --version && python3 --version
+  script:
+    - go run ./cmd/keep-server migrate up
+    - go test -race -tags console_browser -timeout 240s -count=1 -v -run '^TestBBConsoleConnectBrowser$' ./internal/api
+  artifacts:
+    when: always
+    expire_in: 2 weeks
+    paths: [bb-device-connect-screenshots/*.png]

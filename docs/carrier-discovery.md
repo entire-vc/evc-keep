@@ -59,7 +59,9 @@ Supported formats:
   instances of the same permitted variable name in one file are ambiguous
   and refused.
 - YAML (`yaml-scalar`): explicitly permitted dotted mapping paths such as
-  `service.token`, preserving the complete selector as the finding name.
+  `service.token`, or with one list selector per segment such as
+  `agents[name=alpha].mesh_agent_key`, preserving the complete field as the
+  finding name. JSON files are read by the same reader.
   The selected leaf must be a string. A single mapping-root document is
   limited to 1 MiB, depth 32 and 16,384 nodes; duplicate or complex keys,
   aliases, anchors, merge keys, explicit tags, multiple documents and
@@ -144,9 +146,14 @@ variable are one place: one finding there accounts for both. An `mcp-config`
 carrier whose field is not of that form matches no finding, so a complete scan
 always reports it as `unknown_find`.
 For `yaml-scalar`, the finding name is the entire registered dotted field,
-so `service.token` and `other.token` remain different places. A successful
+so `service.token` and `other.token` remain different places, as do
+`agents[name=alpha].mesh_agent_key` and `agents[name=beta].mesh_agent_key`. A successful
 adoption followed by an unchanged read produces `match`; changing that scalar
 produces `stale`. Adoption provenance does not bypass discovery's read policy.
+
+A retired carrier (`keep carriers retire`, below) is not part of the registry
+a discovery compares with: its file is reported as `sprawl`, an incident when it
+still holds an issued value, and never as `unknown_find` when it is gone.
 
 An `unknown_find`, and a `sprawl` holding an issued value, open an incident for
 a person (the line's `incident` is true and it stays open in the report).
@@ -162,6 +169,46 @@ bound while the scan runs, its report is rejected and the run fails. Every
 carrier registration accepts (a target path of up to 4096 characters, a field
 of up to 256) is compared. A report therefore holds at most 4096 findings plus
 1024 `unknown_find` lines.
+
+### Retiring a carrier
+
+A place that should no longer be managed is retired, not deleted, by a human
+admin of the secret's scope:
+
+```sh
+keep carriers retire --secret SECRET_ID --carrier CARRIER_ID [--request-id ID] [--json]
+# POST /orgs/{org_id}/secrets/{secret_id}/carriers/{carrier_id}/retire  {"request_id": "..."}
+```
+
+The answer is `{ok, request_id, carrier_id, status}` and nothing else: no
+value, fingerprint, host or path. The row stays with status `retired` and its
+time, so verify items, discovery observations and adoption receipts keep
+pointing at it, and a `carrier.retire` record is journaled. A retired carrier
+takes no part in verify or rotation, `GET .../carriers` leaves it out unless
+`?include_retired=true`, and discovery reports its file as `sprawl`. A repeat,
+with the same or another request id, answers the same and changes nothing. A
+new registration of the same place revives the carrier only when its deployment
+or adoption job was created after `retired_at`. For prod, approvals decided
+before retirement do not authorize that revival; a different human admin must
+approve it again.
+
+An agent token, whatever its grants, gets the same 404 as a foreign
+organization or a missing carrier, and the command is not offered over MCP. A
+prod secret's carrier waits for a different human admin: the first call answers
+403 `approval_required` (CLI exit 3) and stores a frozen request; the approval
+is decided in the console or on the Mesh gate card like any other, and the
+retry with the same `--request-id` then answers `retired`. A rejected or
+expired approval answers `permission_denied`.
+
+### Rollback after retirement
+
+Keep a server with retire support while retired carriers or retire approvals
+exist. Migration 00075 refuses to downgrade in either case; an older server
+must not be started against schema 75 because it can include retired carriers
+in verify and rotation. Startup's older-schema check does not guarantee a
+refusal for a newer schema. Follow the stop, compatibility check and recovery
+procedure in [Rollback](yaml-carrier-adoption.md#rollback); never delete history
+or reactivate a carrier merely to unblock downgrade.
 
 ### Reading a report in pages
 

@@ -11,7 +11,374 @@ info:
     see pkg/secret.
 security:
   - bearerAuth: []
+x-keep-device-flow:
+  code_ttl_seconds: 600
+  poll_interval_seconds: 5
+  token_ttl_seconds: 7776000
+  binding: [device_code_hash, principal_id, org_id, scope, profile, sponsor_id]
+  issuance: atomic-first-approved-poll
+  token_storage: hash-only
+  poll_identity_source: confirmed-binding-only
+  requester_profile_source: authenticated-token
+  state_responses:
+    pending: [authorization_pending, slow_down]
+    approved: [approved]
+    consumed: [expired_token]
+    denied: [access_denied]
+    expired: [expired_token]
+  credential_surfaces: [start.device_code, first-approved-poll.token]
+  forbidden_surfaces: [logs, audit, events, tools, plugin-ui, model-context]
+  user_code_visibility: [human-plugin-ui, human-console]
+  audit_fields: [device_request_id, request_hash_prefix]
+  audit_actions: [integration.connect.requested, integration.connect.approved, integration.connect.denied, integration.connect.issued, integration.connect.expired, token.self_revoked]
+  issuance_actor_via: console
+x-keep-integration-profiles:
+  bb-plugin:
+    profile: bb-plugin
+    principal_kind: agent
+    principal_prefix: 'bb-plugin:'
+    permissions: [read_metadata, deploy]
+    permission_rule: intersect-sponsor-role
+    target_kinds: [env-file, mcp-config]
+    always_human: true
+    decision_channel: console
+    decision_aal: 2
+    actor_via: bb-plugin
+    requester_via: bb-plugin
+    session_ref_trust: client-asserted
+    denied_operations: [approve, rotate, create_ref, manage_runners, exec_with_secret, adopt_carrier, input-link, mesh, write_host_mapping]
+x-keep-integration-mapping:
+  connection_id_source: server-issued
+  revision_source: server-issued
+  poll_response_schema: DevicePollApprovedWithConnection
+  reconnect_start_schema: DeviceStartReconnectRequest
+  reconnect_confirm_schema: ConnectDecisionWithReconnect
+  reconnect_behavior: new-connection-and-revision
+  reconnect_link: confirmed-supersedes-connection-id
+  reconnect_supersede_authority: sponsor-or-org-admin
+  reconnect_supersede_check_points: [console-confirm, atomic-poll-issue]
+  reconnect_unauthorized_policy: fail-closed-preserve-prior
+  reconnect_invalidation_moment: atomic-on-new-token-issuance-or-self-revoke
+  independent_connections_policy: unaffected
+  revoke_behavior: invalidate-connection-and-revision
+  revoke_triggers: [token-self-revoke, admin-token-revoke, confirmed-reconnect-supersede, sponsor-role-loss]
+  admin_revoke_route: "POST /orgs/{org_id}/tokens/{token_id}/revoke"
+  post_revoke_read_write_policy: fail-closed-all-callers
+  write_channel: console
+  write_principal: human
+  write_role: admin
+  write_aal: 2
+  write_csrf: required
+  write_origin: same-origin
+  confirmation_challenge_source: console-get-server-issued
+  confirmation_challenge_ttl_seconds: 300
+  confirmation_challenge_single_use: true
+  confirmation_session_binding: [confirmation_id, session_id, admin_principal_id]
+  confirmation_url_form_match: connection_id
+  confirmation_revocation_triggers: [session-logout-or-revoke, aal2-loss, admin-role-change, ttl-expiry, connection-revoke, revision-change]
+  write_binding: [org_id, connection_id, revision, host_id, runner_id]
+  write_freshness_checks: [active-org, active-connection, current-revision, active-runner, current-admin-role, active-aal2-session, unconsumed-challenge, url-form-connection-match]
+  write_agent_token_policy: fail-closed
+  read_permission: read_metadata
+  read_authority: keep-only
+  read_stale_revision_policy: fail-closed
+  read_revoked_runner_policy: fail-closed
+  forbidden_fields: [value, plaintext, secret_value, token, device_code, fingerprint, length]
+  audit_actions: [integration.mapping.confirmed, integration.connection.revoked]
+  write_actor_via: console
 paths:
+  /v1/auth/device/start:
+    post:
+      summary: Start a browser-confirmed integration connection
+      security: []
+      description: >
+        Rate limited by source address. The server selects an
+        agent principal; profile and scope cannot be supplied by this client.
+        Codes expire after 600 seconds without renewal. The verification URIs
+        use this server's configured origin and /console/connect; only user_code
+        may be displayed to a human. Credentials never enter logs, audit,
+        events, tools or model context. Every response, including errors, sets
+        Cache-Control no-store and Pragma no-cache. Errors never echo input.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/DeviceStartReconnectRequest'}
+      responses:
+        '200':
+          description: Connection challenge for service code and the human user
+          headers:
+            Cache-Control: {required: true, schema: {type: string, const: no-store}}
+            Pragma: {required: true, schema: {type: string, const: no-cache}}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/DeviceStartResponse'}
+        '400': {$ref: '#/components/responses/DeviceError'}
+        '429': {$ref: '#/components/responses/DeviceError'}
+  /v1/auth/device/poll:
+    post:
+      summary: Exchange one approved connection for its token exactly once
+      security: []
+      description: >
+        Rate limited by source address and device request.
+        Polling sooner than the current interval returns slow_down and adds
+        5 seconds to subsequent intervals. The initial interval is 5 seconds.
+        Only the first approved poll atomically consumes the request and mints
+        its token. Concurrent or repeated polls after consumption return
+        expired_token. Denied and expired requests never issue a token.
+        Principal, organization, scope, profile and sponsor come exclusively
+        from the immutable confirmed binding. Token TTL is 90 days from issue;
+        only its hash is stored. Every response, including errors, sets
+        Cache-Control no-store and Pragma no-cache. Credentials never enter
+        logs, audit, events, tools, plugin UI or model context.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/DevicePollRequest'}
+      responses:
+        '200':
+          description: Closed status or the single approved token response
+          headers:
+            Cache-Control: {required: true, schema: {type: string, const: no-store}}
+            Pragma: {required: true, schema: {type: string, const: no-cache}}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/DevicePollResponse'}
+        '400': {$ref: '#/components/responses/DeviceError'}
+        '429': {$ref: '#/components/responses/DeviceError'}
+  /v1/tokens/self:
+    delete:
+      summary: Revoke only the authenticated token
+      security: [{bearerAuth: []}]
+      description: Revocation is immediate; authentication with the revoked token subsequently fails with 401.
+      responses:
+        '200':
+          description: Token revoked
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/TokenSelfRevokeResult'}
+        '401': {$ref: '#/components/responses/BadRequest'}
+  /console/connect:
+    get:
+      summary: Show the connection and scope selection to a human
+      security: [{consoleSession: []}]
+      x-keep-auth: {principal: human, aal: 2, csrf: required, origin: same-origin}
+      description: >
+        Human session plus AAL2. Displays client, installation label, the
+        profile's closed permissions and scopes permitted by the sponsor's
+        role. Never embeds; frame-ancestors 'none' and X-Frame-Options DENY.
+        All responses use Cache-Control no-store and Pragma no-cache.
+        user_code may be displayed; device_code and token may not.
+      parameters:
+        - {name: code, in: query, required: true, schema: {type: string, minLength: 1, maxLength: 64}}
+      responses:
+        '200':
+          description: Human confirmation form; no credentials
+          headers:
+            Content-Security-Policy: {required: true, schema: {type: string, const: "frame-ancestors 'none'"}}
+            X-Frame-Options: {required: true, schema: {type: string, const: DENY}}
+          content:
+            text/html:
+              schema: {type: string}
+        '303': {description: Human login required; return destination stored in an HttpOnly cookie}
+        '403': {description: AAL2 required}
+    post:
+      summary: Confirm or deny the exact connection binding
+      security: [{consoleSession: []}]
+      x-keep-auth: {principal: human, aal: 2, csrf: required, origin: same-origin}
+      description: >
+        Human session plus AAL2 and CSRF/same-origin validation. Resolve the
+        code to its server-owned device request, validate the selected scope
+        against the sponsor's current role, and bind the hash of device_code_hash,
+        principal_id, org_id, scope, profile and sponsor_id. The principal is
+        server-selected, sponsor is the session's human, profile is bb-plugin.
+        request_id and confirmation_hash come from the displayed server choices.
+        Principal, profile and sponsor fields are rejected in the form.
+        Confirmation makes this snapshot immutable; replay cannot rebind it.
+        All responses use Cache-Control no-store and Pragma no-cache.
+        All responses prohibit framing. No other decision channel can approve
+        a bb-plugin request, including a valid Mesh decision with a human and
+        matching hash. Mesh notifications for this profile have no gate.
+      requestBody:
+        required: true
+        content:
+          application/x-www-form-urlencoded:
+            schema: {$ref: '#/components/schemas/ConnectDecisionWithReconnect'}
+      responses:
+        '200': {description: Static confirmation result; no credential is returned}
+        '400': {description: Invalid form; no submitted field is echoed}
+        '410': {description: Connection unavailable or expired}
+        '403': {description: AAL2 or CSRF/scope check failed}
+        '409': {description: Connection already decided or snapshot changed}
+        '503': {description: Service unavailable; closed error without submitted fields}
+  /console/connections/{connection_id}/mappings:
+    parameters:
+      - {name: connection_id, in: path, required: true, schema: {type: string, format: uuid}}
+    get:
+      summary: Show host-to-runner mapping confirmation form to an organization admin
+      security: [{consoleSession: []}]
+      x-keep-auth: {principal: human, aal: 2, csrf: required, origin: same-origin, role: admin}
+      description: >
+        Same-origin browser request with a human AAL2 console session and
+        active organization admin role. Browser Fetch Metadata or a validated
+        Origin protects challenge creation against cross-site requests.
+        Bearer and agent tokens are rejected fail-closed. Never embeds;
+        frame-ancestors 'none' and X-Frame-Options DENY. All responses set
+        Cache-Control no-store and Pragma no-cache. Displays active connection
+        metadata, current server revision, existing active mappings for this
+        revision, and non-revoked runners in the organization. When host_id and
+        runner_id are selected for preview, Keep verifies that runner_id is
+        active in org_id and issues a server-stored single-use confirmation
+        challenge (confirmation_id, TTL 300 seconds, no renewal) bound to
+        (confirmation_id, session_id, admin_principal_id, org_id, connection_id,
+        revision, host_id, runner_id) and its server-computed confirmation_hash.
+        Query parameters never grant authority on their own.
+      parameters:
+        - {name: host_id, in: query, required: false, schema: {$ref: '#/components/schemas/IntegrationHostID'}}
+        - {name: runner_id, in: query, required: false, schema: {type: string, format: uuid}}
+      responses:
+        '200':
+          description: Human admin mapping confirmation form; no credentials
+          headers:
+            Content-Security-Policy: {required: true, schema: {type: string, pattern: "(^|; )frame-ancestors 'none'($|;)"}}
+            X-Frame-Options: {required: true, schema: {type: string, const: DENY}}
+            Cache-Control: {required: true, schema: {type: string, const: no-store}}
+            Pragma: {required: true, schema: {type: string, const: no-cache}}
+          content:
+            text/html:
+              schema: {type: string}
+        '400': {description: Invalid connection_id or mapping selection}
+        '403': {description: "AAL2, organization admin role, or console session required; agent tokens refused"}
+        '404': {description: Connection unavailable}
+        '409': {description: Runner revoked}
+        '410': {description: Connection revoked or expired}
+        '503': {description: Mapping form unavailable}
+    post:
+      summary: Confirm and store an authoritative host-to-runner mapping
+      security: [{consoleSession: []}]
+      x-keep-auth: {principal: human, aal: 2, csrf: required, origin: same-origin, role: admin}
+      description: >
+        Human console session plus AAL2, CSRF/same-origin validation, and active
+        organization admin role. Bearer and agent tokens (including integration
+        tokens) are rejected fail-closed. Atomically verifies at write time that:
+        (1) path connection_id equals form connection_id;
+        (2) confirmation_id resolves to an unconsumed, non-expired (TTL 300s)
+        server-issued challenge created by GET for the caller's current active
+        AAL2 console session_id and admin_principal_id (revoked immediately on
+        session logout/revocation, AAL2 loss, admin role change, connection
+        revocation, or revision change);
+        (3) the challenge's stored tuple (org_id, connection_id, revision,
+        host_id, runner_id) and confirmation_hash match the submitted form
+        byte-for-byte;
+        (4) org_id is active, connection_id belongs to org_id and is active,
+        revision equals the connection's current server revision, runner_id
+        belongs to org_id and is not revoked, and the human still holds admin
+        role in org_id. Atomically consumes confirmation_id and writes the
+        authoritative mapping. All responses prohibit framing and caching.
+      requestBody:
+        required: true
+        content:
+          application/x-www-form-urlencoded:
+            schema: {$ref: '#/components/schemas/IntegrationHostMappingDecision'}
+      responses:
+        '200':
+          description: Static confirmation result; no credential is returned
+          headers:
+            Content-Security-Policy: {required: true, schema: {type: string, pattern: "(^|; )frame-ancestors 'none'($|;)"}}
+            X-Frame-Options: {required: true, schema: {type: string, const: DENY}}
+            Cache-Control: {required: true, schema: {type: string, const: no-store}}
+            Pragma: {required: true, schema: {type: string, const: no-cache}}
+        '400': {description: Invalid form; no submitted field is echoed}
+        '403': {description: "AAL2, CSRF/same-origin, or organization admin role check failed; agent tokens refused"}
+        '404': {description: "Organization, connection, or runner unavailable"}
+        '409': {description: "Stale revision, revoked runner, consumed challenge, or confirmation mismatch"}
+        '410': {description: "Connection or confirmation challenge expired or revoked"}
+        '503': {description: Service unavailable; closed error without submitted fields}
+  /orgs/{org_id}/connections/{connection_id}/mappings:
+    parameters:
+      - $ref: '#/components/parameters/OrgID'
+      - {name: connection_id, in: path, required: true, schema: {type: string, format: uuid}}
+    get:
+      x-keep-permission: read_metadata
+      summary: Read the Keep-authoritative runner mapping for a host
+      security: [{bearerAuth: []}]
+      description: >
+        Requires an exact organization-scoped bearer token with current
+        read_metadata in org_id. For an integration token, connection_id must
+        match the token's own bound connection. Fails closed for all callers
+        (including an unrelated active org-scoped token with read_metadata)
+        after any connection revocation trigger (token self-revoke, admin
+        revoke via POST /orgs/{org_id}/tokens/{token_id}/revoke, or confirmed
+        reconnect supersede, or sponsor role loss): revoked caller token returns
+        410, expired or unknown caller token returns 401,
+        foreign organization or connection returns 404, revoked connection
+        returns 410, stale or mismatched revision returns 409, and unmapped
+        host or revoked runner returns 404. Returns only the closed
+        IntegrationHostMapping DTO without secrets, fingerprints, or lengths.
+        Sets Cache-Control no-store and Pragma no-cache.
+      parameters:
+        - {name: revision, in: query, required: true, schema: {type: string, format: uuid}}
+        - {name: host_id, in: query, required: true, schema: {$ref: '#/components/schemas/IntegrationHostID'}}
+      responses:
+        '200':
+          description: Keep-authoritative host-to-runner mapping
+          headers:
+            Cache-Control: {required: true, schema: {type: string, const: no-store}}
+            Pragma: {required: true, schema: {type: string, const: no-cache}}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/IntegrationHostMapping'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {description: Authentication required}
+        '404': {description: "Mapping, connection, or organization unavailable"}
+        '409': {description: Stale or mismatched connection revision}
+        '410': {description: "Caller token or connection revoked, or connection expired"}
+        '503': {description: Mapping metadata unavailable}
+  /orgs/{org_id}/runners:
+    parameters:
+      - $ref: '#/components/parameters/OrgID'
+    get:
+      x-keep-permission: read_metadata
+      summary: List runners visible in the authenticated scope
+      security: [{bearerAuth: []}]
+      description: >
+        Requires an exact organization-scoped token and current read_metadata
+        at that organization. Workspace, project and user scopes return 404;
+        query parameters cannot widen the token scope. Labels are a closed
+        environment/platform pair with null for missing values. Name is the
+        registered host. With no recorded heartbeat, status is offline unless
+        revoked, and last_seen_at is null. Offline means activity is unconfirmed;
+        this inventory does not establish availability or permission to deploy.
+      responses:
+        '200':
+          description: Visible runner metadata
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/RunnerList'}
+        '401': {description: Authentication required}
+        '404': {description: Organization unavailable}
+        '503': {description: Runner metadata unavailable}
+  /orgs/{org_id}/secrets/{secret_id}/rotations:
+    parameters:
+      - $ref: '#/components/parameters/OrgID'
+      - {name: secret_id, in: path, required: true, schema: {type: string, format: uuid}}
+    get:
+      x-keep-permission: read_metadata
+      summary: Read the latest rotation results without permission to rotate
+      security: [{bearerAuth: []}]
+      description: >
+        Tenant and secret-scope checks apply. Returns at most the latest 20
+        results, newest first, ties ordered by request_id. Does not grant
+        permission to initiate rotation. Only the closed rotation result fields.
+      responses:
+        '200':
+          description: Latest visible rotation metadata
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/RotationList'}
+        '401': {description: Authentication required}
+        '404': {description: Secret or organization unavailable}
   /v1/input-links:
     post:
       summary: Issue a single-use ciphertext delivery link
@@ -31,7 +398,7 @@ paths:
                 project_id: {type: string, format: uuid}
       responses:
         "429": {description: Per-principal request limit reached; Retry-After says when to retry}
-        '201': {description: Link URL, expiry and request identifier}
+        '201': {description: "Link URL, expiry and request identifier"}
         '401': {description: Authentication required}
         '404': {description: No authorized secret}
         '503': {description: Intake backend unavailable}
@@ -66,8 +433,8 @@ paths:
                     lane: {type: string}
                     key_version: {type: string}
                     fingerprint: {type: string, description: kfp1 fingerprint}
-                    claim_token: {type: string, description: 128 random bits, hex; new at every claim; present it in the ack}
-        '403': {description: The token does not hold the restart:poll role}
+                    claim_token: {type: string, description: "128 random bits, hex; new at every claim; present it in the ack"}
+        '403': {description: "The token does not hold the restart:poll role"}
         '503': {description: Restart queue unavailable}
   /v1/restarts/{request_id}/ack:
     post:
@@ -89,10 +456,71 @@ paths:
       responses:
         '204': {description: Recorded; a repeat with the same token and result is accepted again}
         '400': {description: Unknown result}
-        '403': {description: The token does not hold the restart:poll role}
-        '404': {description: Unknown, foreign, unclaimed or expired request, or a missing or wrong claim token (including a stale holder)}
+        '403': {description: "The token does not hold the restart:poll role"}
+        '404': {description: "Unknown, foreign, unclaimed or expired request, or a missing or wrong claim token (including a stale holder)"}
         '409': {description: The request already finished with another result}
         '503': {description: Restart queue unavailable}
+  /v1/exec-templates/{template_id}:
+    put:
+      summary: Register a fixed exec version-pair template
+      security: [{bearerAuth: []}]
+      parameters:
+        - name: template_id
+          in: path
+          required: true
+          schema: {type: string}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [binary, secret_env]
+              properties:
+                binary: {type: string, description: Absolute executable path on the runner.}
+                secret_env: {type: string, description: Fixed environment variable name for the pair.}
+      responses:
+        '204': {description: Template registered. The runner also needs a matching local template.}
+        '400': {description: Invalid template}
+        '403': {description: Organization administrator required}
+        '404': {description: Exec version pairs disabled}
+        '503': {description: Exec service unavailable}
+  /v1/exec-with-secret:
+    post:
+      summary: Request a console AAL2-approved exec with two versions of one builtin secret
+      description: >
+        Requires enrollment-attested Linux runners with a dedicated UID.
+        KEEP_EXEC_VERSION_PAIRS=1 allows prod secrets on production runners.
+        Either exec version-pair flag set to 1 enables dev secrets on development
+        or staging runners.
+      security: [{bearerAuth: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [secret, runner_id, template_id, expected_version_id, replacement_version_id]
+              properties:
+                secret: {type: string}
+                runner_id: {type: string, format: uuid}
+                template_id: {type: string}
+                expected_version_id: {type: string, format: uuid}
+                replacement_version_id: {type: string, format: uuid}
+                request_id: {type: string, description: Idempotency key for this exact request.}
+                workspace_id: {type: string, format: uuid}
+                project_id: {type: string, format: uuid}
+      responses:
+        '200': {description: Terminal result containing status and metadata only}
+        '202': {description: Pending or awaiting console approval}
+        '400': {description: Invalid request or unsupported provider}
+        '403': {description: Request denied}
+        '404': {description: Exec version pairs disabled or an authorized resource is unavailable}
+        '409': {description: Request id reused with different content}
+        '429': {description: Rate limit reached}
+        '503': {description: Exec service unavailable}
   /v1/deployments:
     post:
       summary: Request a deployment of a secret to a runner target, without the value
@@ -111,6 +539,13 @@ paths:
                 request_id: {type: string}
                 workspace_id: {type: string, format: uuid}
                 project_id: {type: string, format: uuid}
+                context:
+                  type: object
+                  additionalProperties: false
+                  required: [session_ref]
+                  description: Client-asserted correlation metadata; never identity or authority. Not returned or logged.
+                  properties:
+                    session_ref: {type: string, minLength: 1, maxLength: 128, pattern: '^[^\x00]+$'}
                 target:
                   type: object
                   additionalProperties: false
@@ -125,11 +560,11 @@ paths:
                     uid: {type: integer}
                     gid: {type: integer}
       responses:
-        '200': {description: Terminal result, ok or closed error_class}
-        '202': {description: Pending, or approval required with approval id, status and url}
+        '200': {description: "Terminal result, ok or closed error_class"}
+        '202': {description: "Pending, or approval required with approval id, status and url"}
         '400': {description: Rejected target or request}
         '403': {description: Denied by policy}
-        '404': {description: No authorized secret, version or runner}
+        '404': {description: "No authorized secret, version or runner"}
         '409': {description: Request id reused with a different deployment}
         '429': {description: Deployment rate limit reached}
         '503': {description: Deployment service unavailable}
@@ -141,7 +576,7 @@ paths:
         - {name: request_id, in: path, required: true, schema: {type: string}}
       responses:
         "429": {description: Per-principal request limit reached; Retry-After says when to retry}
-        '200': {description: Terminal result with ok, fingerprint, version, healthcheck or error_class}
+        '200': {description: "Terminal result with ok, fingerprint, version, healthcheck or error_class"}
         '202': {description: Pending or approval required}
         '404': {description: Request unavailable}
   /v1/carriers/verify:
@@ -353,7 +788,7 @@ paths:
       responses:
         "429": {description: Per-principal request limit reached; Retry-After says when to retry}
         "202": {description: "generate - the run id as request_id; human_input - a one-time input link (url, expires_at, request_id)"}
-        "400": {description: Body is not exactly {mode}}
+        "400": {description: "Body is not exactly {mode}"}
         "404": {description: Secret not found or no rotate right}
         "409": {description: A rotation of this secret is already running}
         "503": {description: Rotation service unavailable}
@@ -417,6 +852,16 @@ paths:
           format: uuid
     get:
       summary: List the destinations a secret is registered at
+      description: >
+        Retired carriers are left out unless include_retired=true, which lists
+        them too with status retired.
+      parameters:
+        - name: include_retired
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: ["true", "false"]
       responses:
         "200":
           description: OK
@@ -469,6 +914,43 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Error"
+  /orgs/{org_id}/secrets/{secret_id}/carriers/{carrier_id}/retire:
+    parameters:
+      - $ref: "#/components/parameters/OrgID"
+      - {name: secret_id, in: path, required: true, schema: {type: string, format: uuid}}
+      - {name: carrier_id, in: path, required: true, schema: {type: string, format: uuid}}
+    post:
+      summary: Retire a carrier; its verify, discovery and adoption history stays
+      description: >
+        A human admin of the secret's scope only. An agent token, whatever its
+        grants, a foreign organization, a missing right and a carrier that is
+        absent or belongs to another secret all get the same 404. The carrier
+        row is kept with status retired: it leaves verify, rotation and list
+        (see include_retired), and discovery reports its file as sprawl. A new
+        registration of the same place revives it. A prod secret's carrier is
+        retired only after a different human admin approves the frozen request:
+        the first call answers 403 approval_required, the retry with the same
+        request_id answers 200 once approved. Repeating a retire, or retiring a
+        retired carrier, gives the same answer. Unknown body fields are a 400.
+        Not offered over MCP.
+      security: [{bearerAuth: []}]
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RetireCarrierRequest"
+      responses:
+        '200':
+          description: Retired
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/CarrierRetireResult"}
+        '400': {description: Invalid body or include of an unknown field}
+        '403': {description: "error_class approval_required: waits for another admin's approval; permission_denied: the approval was rejected or expired"}
+        '404': {description: "Missing, foreign, not authorized or not a human admin — one answer"}
+        '409': {description: Request id already bound to another retire}
+        '503': {description: Carrier service unavailable}
   /orgs/{org_id}/secrets/{secret_id}/carriers/adopt:
     parameters:
       - $ref: "#/components/parameters/OrgID"
@@ -504,7 +986,7 @@ paths:
               schema: {$ref: "#/components/schemas/CarrierAdoptionResult"}
         '400': {description: Invalid request or unsupported provider}
         '403': {description: Policy or approval refused}
-        '404': {description: Missing, foreign or not authorized — one answer}
+        '404': {description: "Missing, foreign or not authorized — one answer"}
         '409': {description: Request id already bound to a different operation}
         '429': {description: Shared admission rate limit reached}
         '503': {description: Adoption unavailable}
@@ -529,7 +1011,7 @@ paths:
               schema: {$ref: "#/components/schemas/CarrierAdoptionResult"}
         '400': {description: Invalid secret id}
         '403': {description: Policy or approval refused}
-        '404': {description: Missing, foreign or not authorized — one answer}
+        '404': {description: "Missing, foreign or not authorized — one answer"}
         '429': {description: Shared admission rate limit reached}
         '503': {description: Adoption unavailable}
   /orgs/{org_id}/secrets/{secret_id}/carriers/verify:
@@ -557,7 +1039,7 @@ paths:
         '200': {description: Every carrier answered; ok only when all match}
         '202': {description: Runners still answering}
         '400': {description: Invalid request or too many carriers}
-        '404': {description: missing, foreign or not readable by the caller — one answer}
+        '404': {description: "missing, foreign or not readable by the caller — one answer"}
         '409': {description: Request id reused for another secret}
         '429': {description: Verify rate limit reached}
         '503': {description: Verification service unavailable}
@@ -572,7 +1054,7 @@ paths:
       responses:
         '200': {description: Every carrier answered}
         '202': {description: Runners still answering}
-        '404': {description: secret missing, foreign or not readable (secret_not_found), or request unknown or made for another secret (not_found) — the last two are one answer}
+        '404': {description: "secret missing, foreign or not readable (secret_not_found), or request unknown or made for another secret (not_found) — the last two are one answer"}
   /orgs/{org_id}/carriers/discover:
     parameters:
       - $ref: "#/components/parameters/OrgID"
@@ -608,8 +1090,8 @@ paths:
         '202': {description: Runner still scanning}
         '400': {description: Invalid request}
         '403': {description: manage_runners missing}
-        '404': {description: runner or store missing, foreign or not org-owned — one answer}
-        '409': {description: Request id reused, or a discover already running on this runner}
+        '404': {description: "runner or store missing, foreign or not org-owned — one answer"}
+        '409': {description: "Request id reused, or a discover already running on this runner"}
         '429': {description: Discover rate limit reached}
         '503': {description: Discovery service unavailable}
   /orgs/{org_id}/carriers/discover/{request_id}:
@@ -635,7 +1117,7 @@ paths:
             value past total is 400 invalid_argument.
           schema: {type: integer, minimum: 0}
       responses:
-        '200': {description: Report complete, failed or expired}
+        '200': {description: "Report complete, failed or expired"}
         '202': {description: Runner still scanning}
         '400': {description: offset invalid or past the report's total (invalid_argument)}
         '403': {description: manage_runners missing}
@@ -684,6 +1166,12 @@ paths:
           format: uuid
     post:
       summary: Revoke a token immediately
+      description: >
+        Immediately revokes the target token. When the token is bound to an
+        integration connection, atomically invalidates that connection_id and
+        its revision (recording integration.connection.revoked) so all
+        subsequent mapping reads (even by another active org token with
+        read_metadata) and console mapping writes fail closed (410).
       responses:
         "200":
           description: OK
@@ -715,6 +1203,10 @@ paths:
                 $ref: "#/components/schemas/AuditVerifyResult"
 components:
   securitySchemes:
+    consoleSession:
+      type: apiKey
+      in: cookie
+      name: keep_console
     bearerAuth:
       type: http
       scheme: bearer
@@ -727,6 +1219,14 @@ components:
         type: string
         format: uuid
   responses:
+    DeviceError:
+      description: Closed error_class/message/request_id; no code, token or input echo
+      headers:
+        Cache-Control: {required: true, schema: {type: string, const: no-store}}
+        Pragma: {required: true, schema: {type: string, const: no-cache}}
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
     PayloadTooLarge:
       description: >
         request body above the route's ceiling (64 KiB for creating a secret,
@@ -743,8 +1243,268 @@ components:
           schema:
             $ref: "#/components/schemas/Error"
   schemas:
+    DeviceStartRequest:
+      type: object
+      additionalProperties: false
+      required: [client, label]
+      properties:
+        client: {type: string, const: bb-plugin}
+        label:
+          type: string
+          minLength: 1
+          maxLength: 64
+          description: Single-line metatext; reject Cc/Cf/Cs/Co/Zl/Zp and Zs except ASCII space.
+    DeviceStartReconnectRequest:
+      type: object
+      additionalProperties: false
+      required: [client, label]
+      description: >
+        The optional reconnect_connection_id is an unauthenticated hint only; it never
+        revokes any connection until confirmed by a human with AAL2 on
+        /console/connect and atomically applied on first approved poll.
+      properties:
+        client: {type: string, const: bb-plugin}
+        label:
+          type: string
+          minLength: 1
+          maxLength: 64
+          description: Single-line metatext; reject Cc/Cf/Cs/Co/Zl/Zp and Zs except ASCII space.
+        reconnect_connection_id:
+          type: [string, 'null']
+          format: uuid
+          description: Optional prior connection_id hint to supersede after AAL2 confirmation.
+    DeviceStartResponse:
+      type: object
+      additionalProperties: false
+      required: [device_code, user_code, verification_uri, verification_uri_complete, expires_in, interval]
+      properties:
+        device_code: {type: string, minLength: 1, x-keep-sensitive: true}
+        user_code: {type: string, minLength: 1, maxLength: 64}
+        verification_uri: {type: string, format: uri}
+        verification_uri_complete: {type: string, format: uri}
+        expires_in: {type: integer, const: 600}
+        interval: {type: integer, const: 5}
+    DevicePollRequest:
+      type: object
+      additionalProperties: false
+      required: [device_code]
+      properties:
+        device_code: {type: string, minLength: 1, writeOnly: true}
+    DevicePollResponse:
+      oneOf:
+        - $ref: '#/components/schemas/DevicePollPending'
+        - $ref: '#/components/schemas/DevicePollApprovedWithConnection'
+    DevicePollPending:
+      type: object
+      additionalProperties: false
+      required: [status]
+      properties:
+        status: {type: string, enum: [authorization_pending, slow_down, expired_token, access_denied]}
+    DevicePollApproved:
+      type: object
+      additionalProperties: false
+      required: [status, token, org_id, scope, profile, expires_at]
+      properties:
+        status: {type: string, const: approved}
+        token: {type: string, minLength: 1, x-keep-sensitive: true}
+        org_id: {type: string, format: uuid}
+        scope: {$ref: '#/components/schemas/IntegrationScope'}
+        profile: {type: string, const: bb-plugin}
+        expires_at: {type: string, format: date-time, description: Exactly 90 days after token issue.}
+    DevicePollApprovedWithConnection:
+      type: object
+      additionalProperties: false
+      required: [status, token, org_id, scope, profile, expires_at, connection_id, revision]
+      description: >
+        Atomically mints a fresh (connection_id,
+        revision) and, when the AAL2-confirmed binding specifies
+        supersedes_connection_id in the same org_id, re-verifies atomically
+        that the confirming human is still the prior connection's original
+        sponsor or an active org admin before revoking that prior connection,
+        its token, and its revision while leaving independent connections
+        active. If supersede authority is missing or lost, issuance fails
+        closed and preserves the prior connection, token, and revision.
+      properties:
+        status: {type: string, const: approved}
+        token: {type: string, minLength: 1, x-keep-sensitive: true}
+        org_id: {type: string, format: uuid}
+        scope: {$ref: '#/components/schemas/IntegrationScope'}
+        profile: {type: string, const: bb-plugin}
+        expires_at: {type: string, format: date-time, description: Exactly 90 days after token issue.}
+        connection_id: {type: string, format: uuid, description: Server-issued integration connection identifier; newly generated on every connect or reconnect.}
+        revision: {type: string, format: uuid, description: "Server-issued connection revision identifier; invalidated on revoke, role loss, or reconnect."}
+    IntegrationScope:
+      type: string
+      pattern: '^(org|ws|proj|user):[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+    ConnectDecision:
+      type: object
+      additionalProperties: false
+      required: [code, request_id, decision, org_id, scope, confirmation_hash, csrf]
+      properties:
+        code: {type: string, minLength: 1, maxLength: 64}
+        decision: {type: string, enum: [approve, deny]}
+        org_id: {type: string, format: uuid}
+        scope: {$ref: '#/components/schemas/IntegrationScope'}
+        request_id: {type: string, format: uuid}
+        confirmation_hash: {type: string, pattern: '^[0-9a-f]{64}$'}
+        csrf: {type: string, minLength: 1}
+    ConnectDecisionWithReconnect:
+      type: object
+      additionalProperties: false
+      required: [code, request_id, decision, org_id, scope, confirmation_hash, csrf]
+      description: >
+        The optional supersedes_connection_id names one existing connection in org_id
+        confirmed by the human with AAL2 and bound into confirmation_hash.
+        Superseding a connection requires that the confirming AAL2 human is
+        either the original sponsor of supersedes_connection_id or an active
+        admin of org_id; unauthorized AAL2 users are rejected fail-closed (403)
+        and the prior connection, token, and revision remain active. This
+        authority is checked both on console confirmation and atomically when
+        the new token is issued on first approved poll, while independent
+        connections remain active.
+      properties:
+        code: {type: string, minLength: 1, maxLength: 64}
+        decision: {type: string, enum: [approve, deny]}
+        org_id: {type: string, format: uuid}
+        scope: {$ref: '#/components/schemas/IntegrationScope'}
+        request_id: {type: string, format: uuid}
+        supersedes_connection_id: {type: [string, 'null'], format: uuid}
+        confirmation_hash: {type: string, pattern: '^[0-9a-f]{64}$'}
+        csrf: {type: string, minLength: 1}
+    IntegrationHostID:
+      type: string
+      minLength: 1
+      maxLength: 128
+      pattern: '^[^\x00-\x1f\x7f]+$'
+      description: Closed non-empty host identifier without ASCII control characters.
+    IntegrationHostMappingDecision:
+      type: object
+      additionalProperties: false
+      required: [confirmation_id, org_id, connection_id, revision, host_id, runner_id, confirmation_hash, csrf]
+      properties:
+        confirmation_id: {type: string, format: uuid, description: Server-issued single-use confirmation challenge ID from GET preview (TTL 300s).}
+        org_id: {type: string, format: uuid}
+        connection_id: {type: string, format: uuid, description: Must match path parameter connection_id and the challenge record.}
+        revision: {type: string, format: uuid}
+        host_id: {$ref: '#/components/schemas/IntegrationHostID'}
+        runner_id: {type: string, format: uuid}
+        confirmation_hash: {type: string, pattern: '^[0-9a-f]{64}$'}
+        csrf: {type: string, minLength: 1}
+    IntegrationHostMapping:
+      type: object
+      additionalProperties: false
+      required: [org_id, connection_id, revision, host_id, runner_id, runner_status, confirmed_at]
+      properties:
+        org_id: {type: string, format: uuid}
+        connection_id: {type: string, format: uuid}
+        revision: {type: string, format: uuid}
+        host_id: {$ref: '#/components/schemas/IntegrationHostID'}
+        runner_id: {type: string, format: uuid}
+        runner_status: {type: string, enum: [online, offline]}
+        confirmed_at: {type: string, format: date-time}
+    TokenSelfRevokeResult:
+      type: object
+      additionalProperties: false
+      required: [ok, request_id]
+      properties:
+        ok: {type: boolean, const: true}
+        request_id: {type: string}
+    RunnerList:
+      type: object
+      additionalProperties: false
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: {$ref: '#/components/schemas/RunnerMetadata'}
+    RunnerMetadata:
+      type: object
+      additionalProperties: false
+      required: [id, name, host, labels, status, last_seen_at]
+      properties:
+        id: {type: string, format: uuid}
+        name: {type: string}
+        host: {type: string}
+        labels:
+          type: object
+          additionalProperties: false
+          required: [environment, platform]
+          properties:
+            environment: {type: [string, 'null']}
+            platform: {type: [string, 'null']}
+        status: {type: string, enum: [online, offline, revoked]}
+        last_seen_at: {type: [string, 'null'], format: date-time}
+    SecretLifetime:
+      type: object
+      additionalProperties: false
+      required: [expires_at, rotate_every, rotation_due_at]
+      properties:
+        expires_at: {type: [string, 'null'], format: date-time}
+        rotate_every: {type: [integer, 'null'], minimum: 1, maximum: 2147483647, description: Rotation interval in seconds (signed int32).}
+        rotation_due_at:
+          type: [string, 'null']
+          format: date-time
+          readOnly: true
+          description: Minimum of expires_at and current-version created_at plus rotate_every, ignoring null; null when both absent.
+    RotationList:
+      type: object
+      additionalProperties: false
+      required: [items]
+      properties:
+        items:
+          type: array
+          maxItems: 20
+          items: {$ref: '#/components/schemas/RotationMetadata'}
+    RotationMetadata:
+      type: object
+      additionalProperties: false
+      required: [ok, request_id, carriers]
+      properties:
+        ok: {type: boolean}
+        request_id: {type: string}
+        fingerprint: {type: string}
+        version: {type: string}
+        error_class:
+          type: string
+          enum: [no_carriers, deploy_failed, fingerprint_mismatch, unhealthy, verify_failed, revoke_failed, prepare_failed, superseded, internal_error, original_key_unknown, rollback_unconfirmed, permission_denied]
+        healthcheck:
+          type: object
+          additionalProperties: false
+          required: [status, checked_at]
+          properties:
+            status: {type: string, enum: [ok, failed, skipped]}
+            checked_at: {type: string, format: date-time}
+        approval:
+          type: object
+          additionalProperties: false
+          required: [id, status, url]
+          properties:
+            id: {type: string, format: uuid}
+            status: {type: string, enum: [requested, approved, rejected, expired]}
+            url: {type: string, format: uri}
+        carriers:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            required: [carrier_id, phase, state]
+            properties:
+              carrier_id: {type: string, format: uuid}
+              phase: {type: string, enum: [deploy, verify]}
+              state: {type: string, enum: [pending, ok, failed, stale]}
+    IntegrationActor:
+      type: object
+      additionalProperties: false
+      required: [type, id, sponsor_id, via]
+      description: Closed audit actor; via is derived by the server, never accepted as client input.
+      properties:
+        type: {type: string, enum: [user, agent, service, runner, system]}
+        id: {type: string}
+        sponsor_id: {type: string, description: Sponsoring user ID for agent actors; empty for other actor types.}
+        via: {type: string, enum: [api, cli, mcp, mesh-plugin, console, bb-plugin]}
     StoreRef:
       type: object
+      additionalProperties: false
       properties:
         id:
           type: string
@@ -755,6 +1515,7 @@ components:
           type: string
     Secret:
       type: object
+      additionalProperties: false
       description: threat model §4.3 Secret row — the closed field list
       properties:
         id:
@@ -784,8 +1545,18 @@ components:
           type: string
           format: date-time
         expires_at:
-          type: string
+          type: [string, 'null']
           format: date-time
+        rotate_every:
+          type: [integer, 'null']
+          minimum: 1
+          maximum: 2147483647
+          description: Rotation interval in seconds; mutation requires create_ref.
+        rotation_due_at:
+          type: [string, 'null']
+          format: date-time
+          readOnly: true
+          description: Minimum of expires_at and current-version created_at plus rotate_every, ignoring null.
         owner:
           type: string
     SecretVersion:
@@ -857,7 +1628,7 @@ components:
           type: string
         status:
           type: string
-          enum: [registered, stale, unknown]
+          enum: [registered, stale, unknown, retired]
         last_verified_at:
           type: string
           format: date-time
@@ -884,8 +1655,31 @@ components:
             field:
               type: string
               maxLength: 256
-              pattern: '^[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+){0,15}$'
-              description: Exact 1–16 mapping keys; no arrays, globbing or literal-dot keys
+              pattern: '^[A-Za-z0-9_-]+(\[[A-Za-z0-9_-]+=[A-Za-z0-9_.-]{1,64}\])?(\.[A-Za-z0-9_-]+(\[[A-Za-z0-9_-]+=[A-Za-z0-9_.-]{1,64}\])?){0,15}$'
+              description: Exact 1–16 mapping keys, each optionally with one [name=value] selector of the single list element whose string member name equals value; no numeric indexes, globbing or literal-dot keys
+    RetireCarrierRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        request_id:
+          type: string
+          pattern: "^[A-Za-z0-9-]{1,36}$"
+    CarrierRetireResult:
+      type: object
+      additionalProperties: false
+      required: [ok, request_id, carrier_id, status]
+      description: the closed answer of a carrier retire; no value, fingerprint or place
+      properties:
+        ok:
+          type: boolean
+        request_id:
+          type: string
+        carrier_id:
+          type: string
+          format: uuid
+        status:
+          type: string
+          enum: [retired]
     CarrierAdoptionResult:
       type: object
       additionalProperties: false
@@ -926,6 +1720,7 @@ components:
           type: string
     CreateSecretRequest:
       type: object
+      additionalProperties: false
       required: [scope_level, scope_id, name, class, type, provider_ref]
       properties:
         scope_level:
@@ -944,6 +1739,8 @@ components:
           type: string
         provider_ref:
           type: string
+        expires_at: {type: [string, 'null'], format: date-time}
+        rotate_every: {type: [integer, 'null'], minimum: 1, maximum: 2147483647}
     IssueTokenRequest:
       type: object
       required: [kind, principal_id, scope]
@@ -1017,6 +1814,7 @@ components:
           description: RFC 3339 build time, or empty when unknown
     Error:
       type: object
+      additionalProperties: false
       description: threat model §4.3 Error row — the closed field list
       properties:
         error_class:

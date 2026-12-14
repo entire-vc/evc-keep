@@ -362,8 +362,13 @@ fi
 mutate orgmatch-no-principal-passes middleware.go TestIdentity_TenantSwap/org_check_without_authentication_fails_closed 'p, ok := FromContext(r.Context())' 'p, _ := FromContext(r.Context()); ok := true'
 # the sponsor-bound attack: org_id in both rights queries, the kind and sponsor checks
 mutate sponsor-role-no-org       repo.go    $A/forged_principals_get_nothing 'WHERE user_id = $1 AND org_id = $2 AND scope = $3' 'WHERE user_id = $1 AND $2::uuid IS NOT NULL AND scope = $3'
-mutate agent-grants-no-org       repo.go    $A/forged_principals_get_nothing 'FROM agent_grants WHERE agent_id = $1 AND org_id = $2' 'FROM agent_grants WHERE agent_id = $1 AND $2::uuid IS NOT NULL'
-mutate effective-no-kind-check   repo.go    $A/forged_principals_get_nothing 'if p.Kind != KindAgent || p.SponsorUserID == nil {' 'if p.SponsorUserID == nil {'
+# Both lookups enforce the tenant boundary. Remove both in the scratch
+# mutant so the profile lookup cannot repair a grant-query bypass.
+begin agent-grants-no-org $A/forged_principals_get_nothing 'forged principal holds an explicit-grant permission'
+edit repo.go 'FROM agent_grants WHERE agent_id = $1 AND org_id = $2' 'FROM agent_grants WHERE agent_id = $1 AND $2::uuid IS NOT NULL'
+edit integration.go 'SELECT integration_profile FROM agents WHERE org_id=$1 AND id=$2' 'SELECT integration_profile FROM agents WHERE $1::uuid IS NOT NULL AND id=$2'
+run
+mutate effective-no-kind-check   repo.go    $A/forged_principals_get_nothing 'if p.Kind != KindAgent || p.SponsorUserID == nil {' 'if p.SponsorUserID == nil {' 'forged principal holds an explicit-grant permission'
 mutate effective-no-sponsor-check repo.go   $A/forged_principals_get_nothing 'if p.Kind != KindAgent || p.SponsorUserID == nil {' 'if p.Kind != KindAgent {'
 # an attack that expects "no rights" must first see rights where they exist: a
 # sponsor that is never found, or one whose lookup always fails, looks the same

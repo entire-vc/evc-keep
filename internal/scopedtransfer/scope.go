@@ -42,6 +42,7 @@ var scopes = map[string]Scope{
 	"audit_records":                 {ScopeColumn, "org_id", "", ""},
 	"keep_kek":                      {ScopeColumn, "org_id", "", ""},
 	"keep_envelope":                 {ScopeColumn, "store_org", "", ""},
+	"org_alert_channels":            {ScopeColumn, "org_id", "", ""},
 	"keep_org_key_level":            {ScopeColumn, "org_id", "", ""},
 	"org_ca":                        {ScopeColumn, "org_id", "", ""},
 	"scoped_transfer_ledger":        {ScopeColumn, "org_id", "", ""},
@@ -55,7 +56,11 @@ var scopes = map[string]Scope{
 	"approval_requests":             {ScopeColumn, "org_id", "", ""},
 	"deployment_jobs":               {ScopeColumn, "org_id", "", ""},
 	"console_sessions":              {ScopeColumn, "org_id", "", ""},
+	"device_requests":               {ScopeColumn, "org_id", "", ""},
+	"recovery_codes":                {ScopeColumn, "org_id", "", ""},
+	"console_enroll_windows":        {ScopeColumn, "org_id", "", ""},
 	"exec_templates":                {ScopeColumn, "org_id", "", ""},
+	"rotation_incidents":            {ScopeColumn, "org_id", "", ""},
 	"rotation_runs":                 {ScopeColumn, "org_id", "", ""},
 	"rotation_steps":                {ScopeParent, "run_id", "rotation_runs", "id"},
 	"rotation_secret_epochs":        {ScopeColumn, "org_id", "", ""},
@@ -80,6 +85,11 @@ var scopes = map[string]Scope{
 	"mesh_rotator_pending_installs": {ScopeColumn, "org_id", "", ""},
 	"mesh_rotator_bindings":         {ScopeColumn, "org_id", "", ""},
 	"restart_requests":              {ScopeColumn, "org_id", "", ""},
+	"console_totp":                  {ScopeColumn, "org_id", "", ""},
+
+	"integration_connections":        {ScopeColumn, "org_id", "", ""},
+	"integration_host_mappings":      {ScopeColumn, "org_id", "", ""},
+	"integration_mapping_challenges": {ScopeColumn, "org_id", "", ""},
 }
 
 // TableScope returns the scope rule of a registry table.

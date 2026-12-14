@@ -170,8 +170,8 @@ mutate disabled-version-accepted internal/carriers/repo.go \
  'AND NOT disabled ORDER BY' 'ORDER BY' 'TestInactiveCatalogCannotRegister/secret-disabled-false'
 mutate fingerprint-check-removed internal/store/migrations/00015_carriers.sql \
  "CHECK (last_fp ~ '^kfp1:[a-z0-9]{1,16}:[a-z2-7]{16}$')" '' 'TestDirectCarrierConstraints/fingerprint'
-mutate state-check-removed internal/store/migrations/00015_carriers.sql \
- "CHECK (state IN ('registered', 'stale', 'unknown'))" '' 'TestDirectCarrierConstraints/state'
+mutate state-check-removed internal/store/migrations/00075_carrier_retire.sql \
+ "CHECK (state IN ('registered','stale','unknown','retired'));" 'CHECK (true);' 'TestDirectCarrierConstraints/state'
 mutate secret-fk-removed internal/store/migrations/00015_carriers.sql \
  'FOREIGN KEY (org_id, secret_id) REFERENCES secrets(org_id, id),' '' 'TestDirectCarrierConstraints/secret-fk'
 mutate version-share-lock-removed internal/carriers/repo.go \
@@ -198,15 +198,15 @@ mutate metadata-text-decode-accepted internal/carriers/format.go \
 mutate svc-policy-skipped internal/carriers/deploy.go \
  'if !ok {' 'if !ok && false {' 'TestServiceRefusesAnUnapprovedHostBeforeLookingForADeployment'
 MUTATION_OCCURRENCE=1 mutate svc-deployment-skipped internal/carriers/deploy.go \
- 'return Carrier{}, err' 'fp = md.Host' 'TestServiceRefusesWithoutAConfirmedDeployment'
+ 'return Carrier{}, err' 'p.fp = md.Host' 'TestServiceRefusesWithoutAConfirmedDeployment'
 mutate svc-job-version-unmatched internal/carriers/deploy.go \
  'if j.version == version && j.result.Version == version {' 'if j.result.Version == version {' 'TestServiceRefusesWithoutAConfirmedDeployment/job_of_another_version_reporting_this_one'
 mutate svc-reported-version-unmatched internal/carriers/deploy.go \
  'if j.version == version && j.result.Version == version {' 'if j.version == version {' 'TestServiceRefusesWithoutAConfirmedDeployment/job_of_this_version_reporting_another_one'
 mutate svc-fingerprint-not-from-record internal/carriers/deploy.go \
- 'return j.result.Fingerprint, healthKind, nil' 'return "", healthKind, nil' 'TestServiceRegistersOnlyWhatWasDeployed'
+ 'p := proof{fp: j.result.Fingerprint, requested: j.created}' 'p := proof{fp: "", requested: j.created}' 'TestServiceRegistersOnlyWhatWasDeployed'
 mutate svc-healthcheck-from-caller internal/carriers/deploy.go \
- 'md.HealthcheckRef = kind' '_ = kind' 'TestServiceTakesTheHealthcheckFromTheDeploymentRecord'
+ 'md.HealthcheckRef = p.healthKind' '_ = p.healthKind' 'TestServiceTakesTheHealthcheckFromTheDeploymentRecord'
 mutate svc-healthcheck-ignored internal/carriers/deploy.go \
  'return r.Healthcheck == nil || r.Healthcheck.Status == runnerproto.HealthOK || r.Healthcheck.Status == runnerproto.HealthSkipped' 'return true' 'TestServiceRefusesWithoutAConfirmedDeployment/healthcheck_failed'
 mutate svc-host-unchecked internal/carriers/deploy.go \
@@ -214,12 +214,27 @@ mutate svc-host-unchecked internal/carriers/deploy.go \
 mutate svc-policy-decision-ignored internal/carriers/deploy.go \
  'err == nil && d == deployment.Allow {' 'err == nil && d == d {' 'TestServiceRefusesAnUnapprovedDestination/no_policy_rules TestServiceRefusesAnUnapprovedDestination/path_outside_policy'
 mutate svc-prod-self-approved internal/carriers/deploy.go \
- 'registered = registered || (j.runner == id && j.approved)' 'registered = j.runner == id || true' 'TestServiceProductionNeedsAnApprovedDeployment'
+ 'registered, err = e.placeApproved(ctx, org, secret, id, jobs, md)' 'registered, err = true, nil; _ = jobs' \
+ 'TestServiceProductionNeedsAnApprovedDeployment TestPlaceApprovalCountsOnlyThatPlace/approved_place_without_completed_job'
 
-mutate svc-approval-status-ignored internal/carriers/deploy.go \
- "AND a.status='approved')" "AND a.status IS NOT NULL)" 'TestProductionNeedsAnApprovalThatWasGranted'
+# A production place counts once a person approved that exact place
+# (threat model §4.12): one predicate, deployment.PlaceApproved, answers for
+# Submit and for registration, keyed by the place, not by the request.
+mutate svc-approval-status-ignored internal/deployment/place.go \
+ "a.target_key=\$2 AND a.status='approved'" 'a.target_key=$2 AND a.status IS NOT NULL' \
+ 'TestProductionNeedsAnApprovalThatWasGranted TestPlaceApprovalCountsOnlyThatPlace/approval_rejected'
+mutate svc-approval-of-other-place internal/deployment/place.go \
+ "a.target_key=\$2 AND a.status='approved'" "\$2::bytea IS NOT NULL AND a.status='approved'" \
+ 'TestPlaceApprovalCountsOnlyThatPlace/approval_of_another_runner TestPlaceApprovalCountsOnlyThatPlace/approval_of_another_mode TestPlaceApprovalCountsOnlyThatPlace/approval_of_another_owner'
 mutate svc-approval-of-other-runner internal/carriers/deploy.go \
- 'registered = registered || (j.runner == id && j.approved)' 'registered = registered || j.approved' 'TestProductionApprovalOfAnotherRunnerDoesNotCount'
+ 'if j.runner != runner || asked[string(j.place)] {' 'if asked[string(j.place)] {' \
+ 'TestProductionApprovalOfAnotherRunnerDoesNotCount TestPlaceApprovalCountsOnlyThatPlace/approval_of_another_runner'
+mutate svc-approval-of-own-request-only internal/carriers/deploy.go \
+ 'j.created_at, dr.target_key' "j.created_at, (SELECT a.target_key FROM approval_requests a WHERE a.org_id=dr.org_id AND a.deployment_request_id=dr.id AND a.status='approved')" \
+ 'TestApprovedPlaceWhoseJobTheHostRefusedStillRegisters'
+mutate deploy-ignores-approved-place internal/deployment/repo.go \
+ 'registered, err = PlaceApproved(ctx, tx, Place{' '_, err = PlaceApproved(ctx, tx, Place{' \
+ 'TestApprovedPlaceWhoseJobTheHostRefusedStillRegisters TestProductionDeploymentToARetiredPlaceNeedsANewApproval'
 mutate svc-evidence-of-other-secret internal/carriers/deploy.go \
  'WHERE j.org_id=$1 AND j.secret_id=$2 AND' 'WHERE j.org_id=$1 AND $2::text IS NOT NULL AND' 'TestDeploymentOfAnotherSecretIsNoEvidence'
 mutate svc-disabled-secret-approved internal/carriers/deploy.go \
@@ -249,6 +264,55 @@ mutate summary-unknown-omitted internal/carriers/summary.go \
  "WHERE c.state='unknown'" 'WHERE false' TestSummaryCountsCarriersAgainstTheCurrentVersion
 mutate summary-any-org internal/carriers/summary.go \
  'WHERE c.org_id=$1' 'WHERE ($1::uuid IS NOT NULL)' TestSummaryCountsCarriersAgainstTheCurrentVersion
+
+# Carrier retire: only a human retires, a retired carrier leaves the managed
+# list (the one rotation and deployment read) and verify marks, and the
+# downgrade refuses, by its own guard, while a carrier is retired or a retire
+# approval exists (the older CHECKs would refuse too, so the test reads the
+# guard's message).
+mutate retire-agent-allowed internal/carriers/retire.go \
+ 'if in.Actor.Type != audit.ActorUser || in.Actor.ID == "" || in.Actor.SponsorID != "" {' \
+ 'if in.Actor.ID == "" {' 'TestRetireRefusesEveryNonHuman'
+mutate retired-in-managed-list internal/carriers/repo.go \
+ "AND (\$3 OR state<>'retired')" 'AND ($3 OR true)' 'TestRetiredCarrierLeavesManagement'
+MUTATION_OCCURRENCE=2 mutate retired-marked-by-verify internal/carriers/repo.go \
+ "WHERE org_id=\$1 AND id=\$2 AND state<>'retired'\`, org, id)" 'WHERE org_id=$1 AND id=$2`, org, id)' 'TestRetiredCarrierLeavesManagement'
+mutate retire-downgrade-keeps-no-retired internal/store/migrations/00075_carrier_retire.sql \
+ "IF EXISTS (SELECT 1 FROM carriers WHERE state = 'retired')" "IF false AND EXISTS (SELECT 1 FROM carriers WHERE state = 'retired')" 'TestRetireMigrationDowngradeKeepsCarriers'
+mutate retire-downgrade-drops-approvals internal/store/migrations/00075_carrier_retire.sql \
+ "OR EXISTS (SELECT 1 FROM approval_requests WHERE retire_carrier_id IS NOT NULL) THEN" "OR false THEN" 'TestRetireMigrationDowngradeKeepsCarriers'
+
+# A retired carrier comes back only on evidence newer than its retire: a
+# deployment or an attestation requested after it, and for a production place
+# an approval decided after it. Each bound is its own condition.
+mutate revive-on-deployment-before-retire internal/carriers/repo.go \
+ 'WHERE carriers.retired_at IS NULL OR carriers.retired_at < $12' 'WHERE true' \
+ 'TestRetiredPlaceComesBackOnlyOnDeploymentAfterRetire TestRetiredCarrierLeavesManagement'
+mutate revive-evidence-time-not-from-job internal/carriers/deploy.go \
+ 'EvidenceAt: p.requested})' 'EvidenceAt: time.Now().Add(time.Hour)})' 'TestRetiredPlaceComesBackOnlyOnDeploymentAfterRetire'
+mutate place-approval-before-retire internal/deployment/place.go \
+ 'COALESCE(max(c.retired_at),' 'COALESCE(max(c.retired_at) FILTER (WHERE false),' \
+ 'TestProductionDeploymentToARetiredPlaceNeedsANewApproval TestRetiredProductionPlaceNeedsAnApprovalAfterRetire TestPlaceApprovalCountsOnlyThatPlace/approval_decided_before_retire'
+# Only the place's own retire takes its approval back: each coordinate of the
+# retired carrier the bound reads (host through the runner, secret, kind,
+# path, field) is load-bearing.
+mutate place-retire-of-any-host internal/deployment/place.go \
+ ' AND r.host=c.host' '' 'TestPlaceApprovalCountsOnlyThatPlace/retire_of_another_place_keeps_the_approval'
+mutate place-retire-of-any-runner internal/deployment/place.go \
+ 'AND r.id=$4' 'AND $4::uuid IS NOT NULL' 'TestPlaceApprovalCountsOnlyThatPlace/retire_of_another_place_keeps_the_approval'
+mutate place-retire-of-any-secret internal/deployment/place.go \
+ 'AND c.secret_id=$3' 'AND $3::uuid IS NOT NULL' 'TestPlaceApprovalCountsOnlyThatPlace/retire_of_another_place_keeps_the_approval'
+mutate place-retire-of-any-kind internal/deployment/place.go \
+ 'c.target_kind=$5' '$5::text IS NOT NULL' 'TestPlaceApprovalCountsOnlyThatPlace/retire_of_another_place_keeps_the_approval'
+mutate place-retire-of-any-path internal/deployment/place.go \
+ 'c.target_path=$6' '$6::text IS NOT NULL' 'TestPlaceApprovalCountsOnlyThatPlace/retire_of_another_place_keeps_the_approval'
+mutate place-retire-of-any-field internal/deployment/place.go \
+ 'c.target_field=$7' '$7::text IS NOT NULL' 'TestPlaceApprovalCountsOnlyThatPlace/retire_of_another_place_keeps_the_approval'
+mutate adopt-revive-before-retire internal/carriers/adopt.go \
+ 'WHERE carriers.retired_at IS NULL OR carriers.retired_at < (SELECT created_at' 'WHERE true OR carriers.retired_at < (SELECT created_at' \
+ 'TestAdoptionRequestedBeforeRetireDoesNotRevive'
+mutate adopt-refusal-silent internal/carriers/adopt.go \
+ 'if tag.RowsAffected() != 1 {' 'if false {' 'TestAdoptionRequestedBeforeRetireDoesNotRevive'
 
 # The unmutated tree is green: a script whose baseline is red proves nothing.
 if mutation_apply_only; then

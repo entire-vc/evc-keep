@@ -21,6 +21,7 @@ import re
 import subprocess
 import sys
 import urllib.parse
+import urllib.error
 import urllib.request
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -41,7 +42,11 @@ def fetch_green():
     try:
         with urllib.request.urlopen(urllib.request.Request(url, headers={"JOB-TOKEN": token}), timeout=30) as r:
             return r.read(1024).decode("ascii", errors="replace")
-    except Exception as e:  # 404 before the first green batch, or the API is down
+    except urllib.error.HTTPError as e:
+        e.close()
+        print(f"{ARTIFACT} not read: HTTP {e.code}; branch baseline unavailable")
+        return None
+    except Exception as e:  # no response, or the API is down
         print(f"{ARTIFACT} of the last green {JOB} on {ref} not read: {type(e).__name__}")
         return None
 

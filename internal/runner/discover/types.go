@@ -18,7 +18,8 @@ const (
 // Rule comes from trusted local host policy. Names is an exact allowlist;
 // names parsed out of untrusted files cannot become output metadata.
 // Credential files require exactly one policy-supplied name. YAMLScalar names
-// are exact dotted fields; findings preserve the entire field.
+// are exact dotted fields, a [name=value] list selector included; findings
+// preserve the entire field.
 type Rule struct {
 	Glob  string
 	Kind  Kind

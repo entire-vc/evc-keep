@@ -46,6 +46,7 @@ CHECK = os.environ.get("HYGIENE_CHECK") or str(ROOT / "scripts/check-public-hygi
 WORD = "zebra" + "quux"
 PARENT = WORD + "/1111aaaa-parent"
 CHILD = "child/2222bbbb-work"
+MIDDLE = WORD + "/3333cccc-middle"
 PROJECT = "4242"
 IID = 7
 JOB_TOKEN = "job-token-stub"  # pragma: allowlist secret
@@ -292,6 +293,18 @@ class MergedParent(unittest.TestCase):
         self.assertNotIn(WORD, out)
         return out
 
+    def current_target_merge(self, subject=None, body=None):
+        self.api.mrs = [self.w.build()]
+        subject = subject or f"Merge remote-tracking branch 'origin/{PARENT}' into {CHILD}"
+        args = ["commit-tree", self.w.git(self.w.work, "rev-parse", "HEAD^{tree}"),
+                "-p", self.w.head, "-p", self.w.mr["sha"], "-m", subject]
+        if body:
+            args += ["-m", body]
+        merge = self.w.git(self.w.work, *args)
+        self.w.base = self.w.head
+        self.w.git(self.w.work, "reset", "-q", "--hard", merge)
+        self.w.head = merge
+
     def git_failure(self, condition, after=False):
         # Git is an external process: run the real executable, but inject a
         # failing exit for one invocation, optionally after its side effects.
@@ -304,6 +317,137 @@ class MergedParent(unittest.TestCase):
                            f'  {command}\n  exit 2\nfi\nexec {real_git} "$@"\n')
         wrapper.chmod(0o755)
         return str(bindir) + os.pathsep + self.w.env["PATH"]
+
+    def test_green_current_target_default_merge(self):
+        self.current_target_merge()
+        code, out = self.w.run(self.api.url, CI_MERGE_REQUEST_TARGET_BRANCH_NAME=PARENT)
+        self.assertEqual(code, 0, out)
+        self.assertNotIn(WORD, out)
+        self.assertEqual(self.api.seen, [], out)
+
+    def test_red_default_merge_of_another_branch(self):
+        self.current_target_merge()
+        self.red(CI_MERGE_REQUEST_TARGET_BRANCH_NAME="release")
+
+    # ---- merged parent merged in: "origin/<parent>" into the child ----
+
+    def into_line(self, commit, dest="the source branch"):
+        return (f"commit {self.short(commit)}: default merge subject of merged parent "
+                f"!{IID} into {dest}, branch names not checked")
+
+    def parent_into(self, subject=None, second=None, more=(), mr=None, swap=False):
+        """The child's own merge of the parent's accepted head, made while the
+        parent was its target; the parent is now squash-merged and the child
+        targets main. The range is that one merge. second: its merged-in
+        parent (default the parent's head); more: extra parents; mr: edits of
+        the parent's merge request; swap: the parent's head is the first
+        parent and the child's tip the merged-in one."""
+        self.api.mrs = [dict(self.w.build(), **(mr or {}))]
+        w = self.w
+        subject = subject or f"Merge remote-tracking branch 'origin/{PARENT}' into {CHILD}"
+        first, second = w.head, second or w.mr["sha"]
+        if swap:
+            first, second = second, first
+        args = ["commit-tree", w.git(w.work, "rev-parse", "HEAD^{tree}"),
+                "-p", first, "-p", second]
+        for p in more:
+            args += ["-p", p]
+        merge = w.git(w.work, *args, "-m", subject)
+        w.base = w.head
+        w.git(w.work, "reset", "-q", "--hard", merge)
+        w.head = merge
+        return merge
+
+    def parent_into_middle(self, middle=None):
+        """A grandchild's range after both its parents merged: the middle
+        merge request merged the first parent's branch into its own branch,
+        then was squash-merged; the grandchild (CHILD) carries that merge."""
+        w = self.w
+        m = self.parent_into(subject=f"Merge remote-tracking branch 'origin/{PARENT}' into {MIDDLE}")
+        tree = w.git(w.work, "rev-parse", f"{m}^{{tree}}")
+        squash = w.git(w.work, "commit-tree", tree, "-p", w.base, "-m", "feat: middle work")
+        top = w.git(w.work, "commit-tree", tree, "-p", m, "-p", squash,
+                    "-m", f"Merge remote-tracking branch 'origin/main' into {CHILD}")
+        w.base = squash
+        w.git(w.work, "reset", "-q", "--hard", top)
+        w.head = top
+        self.api.mrs.append(dict({"iid": IID + 1, "state": "merged", "source_branch": MIDDLE,
+                                  "target_branch": "main", "sha": m, "merge_commit_sha": None,
+                                  "squash_commit_sha": squash}, **(middle or {})))
+        return m
+
+    def into_green(self, commit, dest="the source branch"):
+        code, out = self.w.run(self.api.url)
+        self.assertEqual(code, 0, out)
+        self.assertIn(self.into_line(commit, dest), out)
+        self.assertNotIn(WORD, out)
+
+    def test_green_parent_into_source_remote_template(self):
+        self.into_green(self.parent_into())
+
+    def test_green_parent_into_source_local_template(self):
+        self.into_green(self.parent_into(subject=f"Merge branch '{PARENT}' into {CHILD}"))
+
+    def test_green_parent_into_source_quoted_template(self):
+        self.into_green(self.parent_into(subject=f"Merge branch '{PARENT}' into '{CHILD}'"))
+
+    def test_green_parent_into_merged_middle(self):
+        self.into_green(self.parent_into_middle(), f"merged parent !{IID + 1}")
+
+    def test_red_parent_into_another_branch(self):
+        # No merge request has that branch: neither the source nor a parent.
+        self.parent_into(subject=f"Merge remote-tracking branch 'origin/{PARENT}' into other/4444dddd-x")
+        self.red()
+
+    def test_red_parent_into_source_with_text_after(self):
+        self.parent_into(subject=f"Merge remote-tracking branch 'origin/{PARENT}' into {CHILD} and more")
+        self.red()
+
+    def test_red_parent_into_merged_in_side_outside_the_parent(self):
+        # The merged-in parent is main, not the parent's accepted head.
+        self.parent_into(second="origin/main")
+        self.red()
+
+    def test_red_parent_into_parents_swapped(self):
+        # The parent's head is the first parent: only the second (merged-in)
+        # parent may prove the merge.
+        self.parent_into(swap=True)
+        self.red()
+
+    def test_red_parent_into_second_into_hides_text(self):
+        # The destination starts after the first "' into ": a name GitLab
+        # vouches for must not hide text before a second one.
+        hidden = f"{PARENT}' into {WORD}-hidden"
+        self.parent_into(subject=f"Merge remote-tracking branch 'origin/{hidden}' into {CHILD}")
+        self.api.mrs.append(dict(self.api.mrs[0], iid=IID + 2, source_branch=hidden))
+        self.red()
+
+    def test_red_parent_into_three_parents(self):
+        self.parent_into(more=["origin/main"])
+        self.red()
+
+    def test_red_parent_into_parent_opened(self):
+        self.parent_into(mr={"state": "opened"})
+        self.red()
+
+    def test_red_parent_into_parent_squash_not_in_base(self):
+        self.parent_into()
+        w = self.w
+        # A root commit: never an ancestor of the diff base.
+        stray = w.git(w.work, "commit-tree", w.git(w.work, "rev-parse", "HEAD^{tree}"),
+                      "-m", "chore: stray")
+        self.api.mrs = [dict(self.api.mrs[0], merge_commit_sha=stray, squash_commit_sha=None)]
+        self.red()
+
+    def test_red_parent_into_middle_opened(self):
+        self.parent_into_middle(middle={"state": "opened"})
+        self.red()
+
+    def test_red_parent_into_middle_head_lacks_the_merge(self):
+        # The middle's accepted head is its squash, not a descendant of the merge.
+        self.parent_into_middle()
+        self.api.mrs[1]["sha"] = self.api.mrs[1]["squash_commit_sha"]
+        self.red()
 
     # ---- green: the three templates, full binding ----
 

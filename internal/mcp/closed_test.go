@@ -24,17 +24,18 @@ var closedAnswers = []struct {
 	typ     reflect.Type
 	allowed map[string]bool
 }{
-	{reflect.TypeOf(Secret{}), names("id", "name", "scope", "class", "type", "description", "store", "provider_ref", "current_version", "created_at", "updated_at", "expires_at", "owner")},
+	{reflect.TypeOf(Secret{}), names("id", "name", "scope", "class", "type", "description", "store", "provider_ref", "current_version", "created_at", "updated_at", "expires_at", "rotate_every", "rotation_due_at", "owner")},
 	{reflect.TypeOf(StoreRef{}), names("id", "name", "provider")},
 	{reflect.TypeOf(SecretVersion{}), names("version", "created_at", "created_by", "fingerprint", "length", "status")},
 	{reflect.TypeOf(InputLink{}), names("url", "expires_at", "request_id")},
 	{reflect.TypeOf(DeployResult{}), names("ok", "request_id", "fingerprint", "version", "healthcheck", "error_class", "approval")},
+	{reflect.TypeOf(deployNotReady{}), names("ok", "error_class", "reason", "message", "request_id", "approval")},
 	{reflect.TypeOf(DeployHealth{}), names("status", "checked_at")},
 	{reflect.TypeOf(DeployApproval{}), names("id", "status", "url")},
 	{reflect.TypeOf(Carrier{}), names("id", "secret_id", "host", "runner_id", "target", "consumer", "healthcheck", "status", "last_verified_at", "fingerprint_match")},
 	{reflect.TypeOf(CarrierVerifyResult{}), names("ok", "request_id", "fingerprint", "version", "carriers")},
 	{reflect.TypeOf(CarrierRow{}), names("id", "host", "runner_id", "target", "status", "last_verified_at", "fingerprint_match", "error_class")},
-	{reflect.TypeOf(CarrierTarget{}), names("kind", "path")},
+	{reflect.TypeOf(CarrierTarget{}), names("kind", "path", "field")},
 	{reflect.TypeOf(RotateResult{}), names("ok", "request_id", "fingerprint", "version", "error_class", "carriers", "approval", "incident_opened")},
 	{reflect.TypeOf(RotateCarrier{}), names("carrier_id", "phase", "state")},
 	{reflect.TypeOf(ErrorAnswer{}), names("error_class", "message", "request_id")},
@@ -67,7 +68,7 @@ func TestAnswerTypesStayInTheClosedList(t *testing.T) {
 				if !registered[ft] {
 					t.Errorf("%s.%s: nested type %s is not registered", e.typ.Name(), f.Name, ft.Name())
 				}
-			case ft.Kind() == reflect.String, ft.Kind() == reflect.Bool, ft.Kind() == reflect.Int:
+			case ft.Kind() == reflect.String, ft.Kind() == reflect.Bool, ft.Kind() == reflect.Int, ft.Kind() == reflect.Int64:
 			default:
 				t.Errorf("%s.%s: open type %s", e.typ.Name(), f.Name, ft)
 			}

@@ -120,12 +120,13 @@ func (f *uiFixture) postForm(path, cookie string, form url.Values, hdr map[strin
 	return rec
 }
 
-// login opens the screen the way Mesh does (?token=) and returns the cookie.
+// login exchanges the Mesh context token via POST /mesh/ui/session and returns the cookie.
 func (f *uiFixture) login(sub, email string) string {
 	f.t.Helper()
-	rec := f.get("/mesh/ui/secrets?token="+url.QueryEscape(f.token(sub, email)), "", nil, true)
-	if rec.Code != http.StatusSeeOther || rec.Header().Get("Location") != "/mesh/ui/secrets" {
-		f.t.Fatalf("login: %d %q", rec.Code, rec.Header().Get("Location"))
+	b, _ := json.Marshal(map[string]string{"token": f.token(sub, email)})
+	rec := f.post("/mesh/ui/session", "", b, sameOriginJSON)
+	if rec.Code != http.StatusOK {
+		f.t.Fatalf("login via /mesh/ui/session: %d", rec.Code)
 	}
 	for _, c := range rec.Result().Cookies() {
 		if c.Name == uiCookie {
@@ -210,15 +211,13 @@ func TestMeshUIRefusesWithoutAValidContext(t *testing.T) {
 	good := f.token("u1", "u1@example.test")
 	parts := strings.Split(good, ".")
 	other := sign(f.mesh.Key0(0), nil, f.mesh.Valid(uuid.NewString(), meshSub("u1"), "u1@example.test")) // workspace not installed
-	cases := map[string]string{                                                                          //nolint:gosec // G101: a URL path, not a credential
+	noHintCases := map[string]string{                                                                    //nolint:gosec // G101: a URL path, not a credential
 		"no token":       "/mesh/ui/secrets",
 		"garbage":        "/mesh/ui/secrets?token=x.y.z",
-		"foreign key":    "/mesh/ui/secrets?token=" + sign(meshfake.NewKey("k1"), nil, f.mesh.Valid(f.ws.String(), meshSub("u1"), "u1@example.test")),
 		"uninstalled ws": "/mesh/ui/secrets?token=" + other,
-		"alg none":       "/mesh/ui/secrets?token=" + parts[0] + "." + parts[1] + ".",
 		"settings":       "/mesh/ui/settings",
 	}
-	for name, p := range cases {
+	for name, p := range noHintCases {
 		rec := f.get(p, "", nil, true)
 		if rec.Code != http.StatusUnauthorized {
 			t.Errorf("%s: status %d, want 401", name, rec.Code)
@@ -229,17 +228,50 @@ func TestMeshUIRefusesWithoutAValidContext(t *testing.T) {
 		if strings.Contains(rec.Body.String(), "<table") {
 			t.Errorf("%s: secrets table in a refusal", name)
 		}
-		// The signed-out screen names the product, as the Mesh sidebar does.
 		if !strings.Contains(rec.Body.String(), "<h1>Keep</h1>") {
 			t.Errorf("%s: signed-out screen does not say Keep", name)
 		}
-		// A refusal never names a framing origin it cannot vouch for.
 		anc := directive(rec.Header().Get("Content-Security-Policy"), "frame-ancestors")
-		if name == "uninstalled ws" || name == "no token" || name == "settings" {
-			if len(anc) != 1 || anc[0] != "'none'" {
-				t.Errorf("%s: frame-ancestors = %v, want 'none'", name, anc)
-			}
+		if len(anc) != 1 || anc[0] != "'none'" {
+			t.Errorf("%s: frame-ancestors = %v, want 'none'", name, anc)
 		}
+		if strings.Contains(rec.Body.String(), `data-login="1"`) {
+			t.Errorf("%s: signed-out screen unexpectedly set data-login=1", name)
+		}
+	}
+	// Backwards-compatible Mesh v1 ?token= mounts expose ONLY the installed workspace framing origin
+	// for postMessage -> POST /mesh/ui/session; they never authenticate or issue cookies on GET.
+	v1HintCases := map[string]string{ //nolint:gosec // G101: a URL path, not a credential
+		"query token": "/mesh/ui/secrets?token=" + url.QueryEscape(good),
+		"foreign key": "/mesh/ui/secrets?token=" + sign(meshfake.NewKey("k1"), nil, f.mesh.Valid(f.ws.String(), meshSub("u1"), "u1@example.test")),
+		"alg none":    "/mesh/ui/secrets?token=" + parts[0] + "." + parts[1] + ".",
+	}
+	for name, p := range v1HintCases {
+		rec := f.get(p, "", nil, true)
+		if rec.Code != http.StatusUnauthorized || len(rec.Result().Cookies()) != 0 {
+			t.Fatalf("%s: status=%d cookies=%d, want 401 and 0 cookies", name, rec.Code, len(rec.Result().Cookies()))
+		}
+		if strings.Contains(rec.Body.String(), "<table") {
+			t.Errorf("%s: secrets table in a refusal", name)
+		}
+		anc := directive(rec.Header().Get("Content-Security-Policy"), "frame-ancestors")
+		if len(anc) != 1 || anc[0] != hostOrigin(t, f.mesh.URL()) {
+			t.Errorf("%s: frame-ancestors = %v, want %s", name, anc, hostOrigin(t, f.mesh.URL()))
+		}
+		if !strings.Contains(rec.Body.String(), `data-login="1"`) {
+			t.Errorf("%s: missing data-login=1 for postMessage login", name)
+		}
+	}
+	// An installed workspace hint permits Mesh framing for postMessage -> POST /mesh/ui/session, without signing in.
+	hinted := f.get("/mesh/ui/secrets?workspace="+f.ws.String(), "", nil, true)
+	if hinted.Code != http.StatusUnauthorized || len(hinted.Result().Cookies()) != 0 {
+		t.Fatalf("workspace hint without cookie: status=%d cookies=%d", hinted.Code, len(hinted.Result().Cookies()))
+	}
+	if anc := directive(hinted.Header().Get("Content-Security-Policy"), "frame-ancestors"); len(anc) != 1 || anc[0] != hostOrigin(t, f.mesh.URL()) {
+		t.Fatalf("workspace hint frame-ancestors = %v, want %s", anc, hostOrigin(t, f.mesh.URL()))
+	}
+	if !strings.Contains(hinted.Body.String(), `data-login="1"`) {
+		t.Fatal("workspace hint missing data-login=1 for postMessage login")
 	}
 	// Cookies that are not this screen's session: a random one and the console's.
 	if rec := f.get("/mesh/ui/secrets", "not-a-session-handle-0000", nil, true); rec.Code != http.StatusUnauthorized {
@@ -249,9 +281,16 @@ func TestMeshUIRefusesWithoutAValidContext(t *testing.T) {
 	if rec := f.get("/mesh/ui/secrets", console.Value+"x", nil, true); rec.Code != http.StatusUnauthorized {
 		t.Errorf("tampered handle: %d", rec.Code)
 	}
-	// Positive control: the same request with the good token passes.
-	if rec := f.get("/mesh/ui/secrets?token="+url.QueryEscape(good), "", nil, true); rec.Code != http.StatusSeeOther {
-		t.Fatalf("harness refuses a valid token: %d", rec.Code)
+	// Positive control: exchange via POST /mesh/ui/session sets the cookie and opens the secrets screen.
+	ck := f.login("u1", "u1@example.test")
+	if rec := f.get("/mesh/ui/secrets", ck, nil, true); rec.Code != http.StatusOK {
+		t.Fatalf("session exchange cookie refused on /mesh/ui/secrets: %d", rec.Code)
+	}
+	// Existing session receiving a v1 ?token= iframe URL drops ?token= via 303 while keeping installed frame-ancestors.
+	if rec := f.get("/mesh/ui/secrets?token="+url.QueryEscape(good), ck, nil, true); rec.Code != http.StatusSeeOther || rec.Header().Get("Location") != "/mesh/ui/secrets" {
+		t.Fatalf("authed ?token= status=%d location=%q, want 303 /mesh/ui/secrets", rec.Code, rec.Header().Get("Location"))
+	} else if anc := directive(rec.Header().Get("Content-Security-Policy"), "frame-ancestors"); len(anc) != 1 || anc[0] != hostOrigin(t, f.mesh.URL()) {
+		t.Fatalf("authed ?token= frame-ancestors = %v, want %s", anc, hostOrigin(t, f.mesh.URL()))
 	}
 	// A session handle that came from the agent kind, not a person, is no session of this screen.
 	if f.count(`SELECT count(*) FROM users WHERE external_ref LIKE 'mesh:%' AND org_id=$1`, f.org.ID) != 1 {
@@ -766,5 +805,67 @@ func TestMeshUIKeyLevelChangeWiredInProduction(t *testing.T) {
 	}
 	if c.In(dump.String()) {
 		t.Fatal("canary reached the page, the log or the journal")
+	}
+}
+
+func TestMeshUIKeyLevelRequiresAAL2WhenRequire2FAEnabled(t *testing.T) {
+	f := newUIFixture(t)
+	admin := f.login("boss", "b@example.test")
+	f.grant("boss", identity.RoleAdmin)
+
+	ir := identity.NewRepo(f.pool)
+	if err := ir.SetRequire2FA(context.Background(), f.org.ID, true, "test"); err != nil {
+		t.Fatalf("SetRequire2FA: %v", err)
+	}
+	sess, err := ir.LookupSession(context.Background(), admin)
+	if err != nil {
+		t.Fatalf("LookupSession: %v", err)
+	}
+	f.kl.weaken = true
+	form := url.Values{"csrf": {sess.CSRF}, "level": {"organization"}, "confirm_weakening": {"yes"}}
+	rec := f.postForm("/mesh/ui/settings/key-level", admin, form, nil)
+	if rec.Code != http.StatusForbidden || f.kl.calls != 0 || f.kl.level != "user" {
+		t.Fatalf("AAL1 under console_require_2fa: code=%d calls=%d level=%s, want 403/0/user", rec.Code, f.kl.calls, f.kl.level)
+	}
+
+	raisedCookie, raisedSess, err := ir.RaiseSession(context.Background(), admin, identity.MethodTOTP)
+	if err != nil {
+		t.Fatalf("RaiseSession: %v", err)
+	}
+	form.Set("csrf", raisedSess.CSRF)
+	okRec := f.postForm("/mesh/ui/settings/key-level", raisedCookie, form, nil)
+	if okRec.Code != http.StatusOK || f.kl.level != "organization" {
+		t.Fatalf("AAL2 under console_require_2fa: code=%d level=%s, want 200/organization", okRec.Code, f.kl.level)
+	}
+}
+
+func TestMeshUISessionPreauthRateLimit(t *testing.T) {
+	f := newMeshFixtureOn(t, testPool(t), true, tightLimits)
+	m := meshfake.New(meshfake.NewKey("k1"))
+	t.Cleanup(m.Close)
+	ws := uuid.New()
+	b, _ := json.Marshal(map[string]string{"mesh_url": m.URL(), "workspace_id": ws.String(),
+		"extension_token": canary.New().Value(1), "events_endpoint_secret": canary.New().Value(2), "mode": "extension"})
+	if rec := f.post("/mesh/install", f.admin, b, nil); rec.Code != http.StatusOK {
+		t.Fatalf("install: %d", rec.Code)
+	}
+	uf := &uiFixture{sessionFixture: &sessionFixture{meshFixture: f, mesh: m, ws: ws}}
+	uf.peer = attackerPeer
+	badBody := []byte(`{"token":"x.y.z"}`)
+	for i, want := range []int{http.StatusUnauthorized, http.StatusUnauthorized, http.StatusTooManyRequests} {
+		rec := uf.post("/mesh/ui/session", "", badBody, sameOriginJSON)
+		if rec.Code != want {
+			t.Fatalf("bad /mesh/ui/session #%d: code=%d, want %d", i+1, rec.Code, want)
+		}
+		if want == http.StatusTooManyRequests && rec.Header().Get("Retry-After") == "" {
+			t.Fatal("429 response missing Retry-After")
+		}
+	}
+	uf.peer = meshPeer
+	for i := 0; i < 3; i++ {
+		goodBody, _ := json.Marshal(map[string]string{"token": uf.token("u1", "u1@example.test")})
+		if rec := uf.post("/mesh/ui/session", "", goodBody, sameOriginJSON); rec.Code != http.StatusOK {
+			t.Fatalf("valid /mesh/ui/session #%d over budget=2: code=%d", i+1, rec.Code)
+		}
 	}
 }

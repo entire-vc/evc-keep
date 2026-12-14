@@ -2,6 +2,7 @@ package deployment
 
 import (
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"sort"
@@ -29,26 +30,29 @@ const (
 // template at request time, so an edit of the template afterwards cannot
 // change what an existing approval covers.
 type execSnapshot struct {
-	TemplateID   string            `json:"template_id"`
-	Digest       string            `json:"digest"`
-	Mode         string            `json:"mode"`
-	Destinations []string          `json:"destinations,omitempty"`
-	Params       map[string]string `json:"params,omitempty"`
+	TemplateID           string            `json:"template_id"`
+	Digest               string            `json:"digest"`
+	Mode                 string            `json:"mode"`
+	Destinations         []string          `json:"destinations,omitempty"`
+	Params               map[string]string `json:"params,omitempty"`
+	ReplacementVersionID string            `json:"replacement_version_id,omitempty"`
 }
 
 // ExecRequest is an exec_with_secret request: authenticated references, a
 // template id and the values of its parameters. The template itself comes
 // from the organization's policy, never from the request.
 type ExecRequest struct {
-	OrgID      uuid.UUID
-	Scope      tenancy.Scope
-	SecretID   uuid.UUID
-	VersionID  uuid.UUID
-	RunnerID   uuid.UUID
-	RequestID  string
-	Actor      audit.Actor
-	TemplateID string
-	Params     map[string]string
+	OrgID     uuid.UUID
+	Scope     tenancy.Scope
+	SecretID  uuid.UUID
+	VersionID uuid.UUID
+	// ReplacementVersionID requests a pair of versions of the same secret.
+	ReplacementVersionID uuid.UUID
+	RunnerID             uuid.UUID
+	RequestID            string
+	Actor                audit.Actor
+	TemplateID           string
+	Params               map[string]string
 }
 
 // PutExecTemplate registers or replaces an organization's exec template. It
@@ -162,10 +166,28 @@ func execJob(s execSnapshot) *runnerproto.Exec {
 	return &runnerproto.Exec{TemplateID: s.TemplateID, Digest: s.Digest, Params: s.Params}
 }
 
+func execPairBinding(base [32]byte, requestID, replacementID string) [32]byte {
+	return bindHash("keep/exec/request-pair/v1", hex.EncodeToString(base[:]), requestID, replacementID)
+}
+
+func execTargetKey(org, secretID, runnerID uuid.UUID, snapshot []byte) [32]byte {
+	return bindHash(execTargetDomain, org.String(), secretID.String(), runnerID.String(), string(snapshot))
+}
+
+func execPairTargetKey(org, secretID, expectedID, runnerID uuid.UUID, snapshot []byte) [32]byte {
+	return bindHash("keep/exec/target-pair/v1", org.String(), secretID.String(), expectedID.String(), runnerID.String(), string(snapshot))
+}
+
+func (r *Repo) versionPairAllowed(host Host, value frozenSecret, template loadedTemplate) bool {
+	return r.versionPairs.Allows(value.class, host.AttributesKnown, host.UIDShared, host.Labels) &&
+		value.provider == runnerproto.ProviderBuiltin && runnerproto.IsVersionPairTemplate(template.tpl)
+}
+
 // SubmitExec creates exactly one durable decision for an exec request id. A
 // template that declares network destinations always waits for a human, and
-// no job row exists until the approval of exactly those destinations;
-// a template with network none follows the secret's class like a deployment.
+// no job row exists until the approval of exactly those destinations. A
+// version pair always requires console AAL2. A single version with network
+// none follows the secret's class like a deployment.
 func (r *Repo) SubmitExec(ctx context.Context, in ExecRequest) (Outcome, error) {
 	c := commonRequest{OrgID: in.OrgID, Scope: in.Scope, SecretID: in.SecretID, VersionID: in.VersionID, RunnerID: in.RunnerID, RequestID: in.RequestID, Actor: in.Actor}
 	if r == nil || r.pool == nil || r.journal == nil || r.trust == nil {
@@ -173,6 +195,10 @@ func (r *Repo) SubmitExec(ctx context.Context, in ExecRequest) (Outcome, error) 
 	}
 	if c.OrgID == uuid.Nil || c.SecretID == uuid.Nil || c.VersionID == uuid.Nil || c.RunnerID == uuid.Nil || c.Scope.ID == uuid.Nil ||
 		!reqid.Valid(c.RequestID) || c.Actor.ID == "" || !knownActor(c.Actor) {
+		return Outcome{}, ErrInvalidArgument
+	}
+	pair := in.ReplacementVersionID != uuid.Nil
+	if pair && (!r.versionPairs.Enabled() || in.ReplacementVersionID == c.VersionID) {
 		return Outcome{}, ErrInvalidArgument
 	}
 	tx, err := r.pool.Begin(ctx)
@@ -201,12 +227,24 @@ func (r *Repo) SubmitExec(ctx context.Context, in ExecRequest) (Outcome, error) 
 		return Outcome{}, ErrInvalidArgument
 	}
 	snap := snapshotOf(in.TemplateID, lt, in.Params)
+	if pair {
+		if !runnerproto.IsVersionPairTemplate(lt.tpl) {
+			return Outcome{}, ErrInvalidArgument
+		}
+		snap.ReplacementVersionID = in.ReplacementVersionID.String()
+	}
 	execJSON, err := json.Marshal(snap)
 	if err != nil {
 		return Outcome{}, ErrInvalidArgument
 	}
 	requestHash := execBinding(c.OrgID, c.SecretID, c.VersionID, c.RunnerID, c.Scope.String(), snap, string(c.Actor.Type), c.Actor.ID, c.Actor.SponsorID, string(c.Actor.Via))
-	targetKey := bindHash(execTargetDomain, c.OrgID.String(), c.SecretID.String(), c.RunnerID.String(), string(execJSON))
+	if pair {
+		requestHash = execPairBinding(requestHash, c.RequestID, snap.ReplacementVersionID)
+	}
+	targetKey := execTargetKey(c.OrgID, c.SecretID, c.RunnerID, execJSON)
+	if pair {
+		targetKey = execPairTargetKey(c.OrgID, c.SecretID, c.VersionID, c.RunnerID, execJSON)
+	}
 	prior, found, err := priorOutcome(ctx, tx, c.OrgID, c.RequestID, requestHash[:])
 	if err != nil {
 		return Outcome{}, err
@@ -227,6 +265,20 @@ func (r *Repo) SubmitExec(ctx context.Context, in ExecRequest) (Outcome, error) 
 	if err != nil {
 		return Outcome{}, err
 	}
+	if pair {
+		if !r.versionPairAllowed(host, secret, lt) {
+			status = Denied
+		} else {
+			replacement, err := loadSecret(ctx, tx, Request{OrgID: c.OrgID, Scope: c.Scope, SecretID: c.SecretID, VersionID: in.ReplacementVersionID})
+			if err != nil {
+				return Outcome{}, err
+			}
+			if replacement.providerVersion == secret.providerVersion {
+				return Outcome{}, ErrInvalidArgument
+			}
+			status = NeedsApproval
+		}
+	}
 	if status == Queued {
 		limited, lerr := rateLimited(ctx, tx, c.OrgID, c.SecretID, c.RunnerID, limit)
 		if lerr != nil {
@@ -236,7 +288,7 @@ func (r *Repo) SubmitExec(ctx context.Context, in ExecRequest) (Outcome, error) 
 			status = RateLimited
 		}
 	}
-	return r.finish(ctx, tx, finishInput{in: c, secret: secret, status: status, requestHash: requestHash, targetKey: targetKey, targetJSON: []byte(`{}`), execJSON: execJSON,
+	return r.finish(ctx, tx, finishInput{in: c, secret: secret, status: status, requestHash: requestHash, targetKey: targetKey, targetJSON: []byte(`{}`), execJSON: execJSON, consoleOnly: pair,
 		job: func(row uuid.UUID) (uuid.UUID, error) {
 			return insertExecJob(ctx, tx, c.OrgID, c.RunnerID, row, c.RequestID, c.SecretID, c.VersionID, secret, execJob(snap))
 		}})

@@ -196,7 +196,7 @@ func (r *rotFixture) runner(ctx context.Context) {
 		for _, j := range jobs {
 			res := runnerproto.Result{OK: true, Fingerprint: j.fp, Version: j.ver}
 			state, class := "match", ""
-			if j.action == "deploy" && r.failDeploy[j.carrier] {
+			if j.action == "deploy" && r.failDeploy[j.carrier] && j.ver != "1" {
 				res = runnerproto.Result{ErrorClass: runnerproto.ErrClassPolicyDenied}
 			}
 			enc, _ := json.Marshal(res)

@@ -1,5 +1,5 @@
-// Package security holds an independent attack suite against code already
-// merged to main (MR !1–!6). It is written from outside every package it
+// Package security holds an independent attack suite against the core packages.
+// It is written from outside every package it
 // attacks, using only exported API — the same vantage point an attacker or
 // a careless caller elsewhere in the codebase would have. It does not
 // replace the developers' own white-box tests; it exists to catch what a
@@ -7,8 +7,7 @@
 // encoding/gob, reflect, panic/recover, or a generic interface dispatch the
 // package author did not anticipate.
 //
-// See CONTRIBUTING.md and the threat model doc
-// (ca015950-a138-416f-accd-7915631eaab0) §4.4 for the contract this file
+// See CONTRIBUTING.md and docs/ for the security contract this file
 // tests: a secret.Value must never surface its plaintext through any
 // formatting, encoding, or panic path.
 package security

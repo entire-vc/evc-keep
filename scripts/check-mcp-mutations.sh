@@ -171,6 +171,15 @@ mutate verify-carrier-rows-unbounded tools.go ' || len(r.Carriers) > maxCarrierR
 mutate verify-wait-unbounded tools.go '|| wait < 0 || wait > maxWait {' '{' 2
 mutate verify-takes-a-value tools.go '`json:"wait_seconds"`' '`json:"wait_seconds"`; Value string `json:"value"`' 2
 mutate verify-carrier-row-opens    types.go '`json:"error_class,omitempty"`' '`json:"error_class,omitempty"`; Value string `json:"value"`' 3 TestAnswerTypesStayInTheClosedList
+mutate carrier-target-type-opens   types.go '`json:"field,omitempty"`' '`json:"field,omitempty"`; Value string `json:"value"`' 1 TestAnswerTypesStayInTheClosedList
+mutate carrier-target-field-omitempty-dropped types.go '`json:"field,omitempty"`' '`json:"field"`' 1 TestVerifyCarriersAcceptsYAMLScalarTargetField
+mutate verify-carrier-target-field-open tools.go '!validCarrierTargetField(c.Target) ||' 'false ||' 1 TestVerifyCarriersRefusesInvalidTargetFieldWithoutEcho
+mutate register-carrier-target-field-open tools.go '|| !validCarrierTargetField(out.Target) {' '|| false {' 1 TestRegisterCarrierTargetFieldContract
+mutate register-carrier-target-kind-open tools.go '!plain(out.Target.Kind, 32) ||' 'false ||' 1 TestRegisterCarrierTargetFieldContract
+mutate register-carrier-target-path-open tools.go '!plain(out.Target.Path, 4096) ||' 'false ||' 1 TestRegisterCarrierTargetFieldContract
+mutate carrier-target-field-yaml-open tools.go 'return (runnerproto.Target{Kind: runnerproto.TargetYAMLScalar, Path: "/yaml", Field: tg.Field, Mode: 0o600}).Validate() == nil' 'return true' 1 TestVerifyCarriersRefusesInvalidTargetFieldWithoutEcho
+mutate carrier-target-field-yaml-plain-only tools.go 'return (runnerproto.Target{Kind: runnerproto.TargetYAMLScalar, Path: "/yaml", Field: tg.Field, Mode: 0o600}).Validate() == nil' 'return plain(tg.Field, 256)' 1 TestVerifyCarriersRefusesInvalidTargetFieldWithoutEcho
+mutate carrier-target-field-legacy-open tools.go 'return tg.Field == ""' 'return true' 1 TestVerifyCarriersRefusesInvalidTargetFieldWithoutEcho
 # protocol
 mutate id-any-echoed       server.go '!notification && !integerID.Match(req.ID) {' '!notification && false {'
 mutate id-string-allowed   server.go '{0,15})$`)' '{0,15})$|^".*"$`)'

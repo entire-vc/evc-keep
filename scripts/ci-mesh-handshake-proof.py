@@ -3,7 +3,7 @@
 
 Runs TestMeshHandshakeUpgradesStoreBinding on a real PostgreSQL twice on the
 pipeline commit: once with only internal/api/mesh_handshake.go replaced by the
-pinned !315 merge version (the upgrade itself succeeds with 200, then the store
+pinned pre-upgrade merge version (the upgrade itself succeeds with 200, then the store
 events secret no longer verifies: the lookup the extension's health goes through
 must go RED), once
 unchanged (all subtests GREEN, nothing skipped). Go Output events are never

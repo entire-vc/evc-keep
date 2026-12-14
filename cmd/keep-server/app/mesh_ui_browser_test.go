@@ -123,22 +123,17 @@ func TestMeshUIBrowserScenario(t *testing.T) {
 		q := r.URL.Query()
 		sub := q.Get("sub")
 		src := keep.URL + side.Path
+		entry := src + "?workspace=" + f.ws.String()
 		fresh := f.token(sub, sub+"@example.test")
-		first := fresh
-		if q.Get("expired") == "1" { // the URL token has lapsed; the screen must sign in through mesh.context
-			c := f.mesh.Valid(f.ws.String(), meshSub(sub), sub+"@example.test")
-			c["iat"], c["nbf"], c["exp"] = time.Now().Add(-20*time.Minute).Unix(), time.Now().Add(-20*time.Minute).Unix(), time.Now().Add(-10*time.Minute).Unix()
-			first = sign(f.mesh.Key0(0), nil, c)
-		}
 		auto := ""
 		if q.Get("autoload") == "1" {
-			auto = fmt.Sprintf(" src=%q", src+"?token="+first)
+			auto = fmt.Sprintf(" src=%q", entry)
 		}
 		w.Header().Set("Content-Type", "text/html")
 		page := fmt.Sprintf(`<!doctype html><html><head><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><link rel=stylesheet href=/parent.css></head>
 <body data-keep=%q data-context=%q data-theme=%q data-src=%q data-fresh=%q><nav id=side><strong>Mesh</strong><a>Projects</a><a id=secrets-nav aria-current=page>%s</a></nav>
 <div id=main><div id=bar>workspace: <span id=where></span> <span id=toast></span></div><iframe id=keep title=%q %s%s></iframe></div><script src=/parent.js></script></body></html>`,
-			keep.URL, map[bool]string{true: "0", false: "1"}[q.Get("context") == "0"], map[bool]string{true: "dark", false: ""}[q.Get("theme") == "dark"], src+"?token="+first, fresh, html.EscapeString(side.Title), side.Title, meshFrameSandbox, auto)
+			keep.URL, map[bool]string{true: "0", false: "1"}[q.Get("context") == "0"], map[bool]string{true: "dark", false: ""}[q.Get("theme") == "dark"], entry, fresh, html.EscapeString(side.Title), side.Title, meshFrameSandbox, auto)
 		_, _ = io.WriteString(w, page) //nolint:gosec // G705: test fake page, its inputs are the harness's own URLs and tokens
 	})
 	f.mesh.SetPages(mux)

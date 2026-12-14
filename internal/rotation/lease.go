@@ -89,3 +89,22 @@ func IsRollback(ctx context.Context) bool {
 	v, _ := ctx.Value(rollbackKey{}).(bool)
 	return v
 }
+
+type deployAttemptKey struct{}
+
+func withDeployAttempt(ctx context.Context, attempt int) context.Context {
+	return WithDeployAttempt(ctx, attempt)
+}
+
+// WithDeployAttempt attaches the 1-based deployment attempt number to ctx so
+// forward-only retries derive distinct idempotency keys after a failed layout.
+func WithDeployAttempt(ctx context.Context, attempt int) context.Context {
+	return context.WithValue(ctx, deployAttemptKey{}, attempt)
+}
+
+// DeployAttempt returns the 1-based deployment attempt attached to ctx, or 0
+// when no attempt was attached.
+func DeployAttempt(ctx context.Context) int {
+	v, _ := ctx.Value(deployAttemptKey{}).(int)
+	return v
+}

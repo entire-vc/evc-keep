@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strings"
 	"time"
 
 	"github.com/entire-vc/evc-keep/internal/identity"
@@ -30,8 +29,10 @@ func NewFederation(pool *pgxpool.Pool, repo *Repo, ids *identity.Repo, ver *Veri
 }
 
 // ExternalRef is the stable key of a Mesh person in one Keep organisation.
-func ExternalRef(meshURL, userID string) string {
-	return "mesh:" + strings.TrimRight(meshURL, "/") + ":" + userID
+// An address or subject SubjectRef refuses is an error, never an empty key:
+// an empty key would map every person of that installation onto one user.
+func ExternalRef(meshURL, userID string) (string, error) {
+	return identity.SubjectRef(identity.SubjectSchemeMesh, meshURL, userID)
 }
 
 // ExtensionInstallation is Installation for a workspace connected as an
@@ -84,10 +85,14 @@ func (f *Federation) SignIn(ctx context.Context, tok ContextToken) (handle strin
 	// The gate answers name the Mesh user by id; a subject that is not one
 	// could never be linked, so it does not sign in either.
 	meshUser, err := uuid.Parse(claims.Subject)
+	if err != nil || meshUser.String() != claims.Subject {
+		return "", identity.Session{}, ErrInvalidContext
+	}
+	ref, err := ExternalRef(meshURL, claims.Subject)
 	if err != nil {
 		return "", identity.Session{}, ErrInvalidContext
 	}
-	user, err := f.findOrCreate(ctx, org, ExternalRef(meshURL, claims.Subject), claims.Email)
+	user, err := f.findOrCreate(ctx, org, ref, claims.Email)
 	if err != nil {
 		return "", identity.Session{}, err
 	}

@@ -87,7 +87,7 @@ func TestExfiltratorsRefused(t *testing.T) {
 		// exactly like its ASCII twin (the "host:port arg" case above).
 		{"homoglyph host:port arg", tpl("/opt/tool/bin/uploader", "\u0430pi.example.com:443"), execpolicy.ErrNetworkArg},
 		{"homoglyph bare host arg", tpl("/opt/tool/bin/uploader", "\u0430pi.example.com"), execpolicy.ErrNetworkArg},
-		// #77c0007e: a bare host needs no Latin letter to be a host. An IDN
+		// A bare host needs no Latin letter to be a host. An IDN
 		// top-level zone (Cyrillic .rf, .中国) is never a file extension; a
 		// lookalike hidden inside one hyphen segment ("paypal-login" with a
 		// Cyrillic a) is still a homoglyph; and a non-Latin name followed by
@@ -114,13 +114,13 @@ func TestExfiltratorsRefused(t *testing.T) {
 		{"empty allowlist", withNet(tpl("/usr/bin/curl", "https://api.github.com")), execpolicy.ErrBadDestination},
 		{"wildcard dest", withNet(tpl("/usr/bin/curl"), execpolicy.Destination{Host: "*.example", Port: 443}), execpolicy.ErrBadDestination},
 
-		// #bce6c8a9: a bare decimal integer as Destination.Host — hostRe
+		// A bare decimal integer as Destination.Host — hostRe
 		// alone accepts it as a "hostname", but 2130706433 decodes to
 		// 127.0.0.1 (the runner's own loopback) and the approver at §4.5
 		// is shown "2130706433", not the address it resolves to.
 		{"decimal-encoded destination", withNet(tpl("/usr/bin/curl"),
 			execpolicy.Destination{Host: "2130706433", Port: 443}), execpolicy.ErrBadDestination},
-		// #88aa68e2: the same class in every other radix inet_aton and
+		// The same class in every other radix inet_aton and
 		// curl accept — hex, octal, leading zeros, and the 1–3 part short
 		// forms. Each of these reaches 127.0.0.1 (or 10.0.0.1), and the
 		// approver would be shown the encoded string, not the address.
@@ -217,7 +217,7 @@ func TestLegitimateTemplates(t *testing.T) {
 			t.Fatalf("got %+v, want approval for exactly %v", d, github)
 		}
 	})
-	// The numeric-host guard (#88aa68e2) must not refuse what a template
+	// The numeric-host guard must not refuse what a template
 	// author legitimately writes: names whose last label is not a number
 	// (even when other labels are, or look like hex) and an IPv4 address
 	// spelled in its one canonical dotted-decimal form.
@@ -237,15 +237,15 @@ func TestLegitimateTemplates(t *testing.T) {
 // Offline templates keep ordinary arguments that merely contain ':' or '@'.
 // Their boundary is OS isolation; refusing these would buy nothing and push
 // template authors back to shell scripts. Dotted filenames must also survive
-// the bare-host homoglyph guard added for #8de21d93: a single-script literal
-// like "backup.tar.gz" is not a disguised hostname, it is a filename. Since
-// #77c0007e a non-Latin file name with a known extension (a Cyrillic "report.pdf") is a
+// the bare-host homoglyph guard: a single-script literal
+// like "backup.tar.gz" is not a disguised hostname, it is a filename.
+// A non-Latin file name with a known extension (a Cyrillic "report.pdf") is a
 // filename too; a non-Latin name with any other ending is a host.
 func TestOfflineOrdinaryArgumentsAccepted(t *testing.T) {
 	for _, a := range []string{
 		"--since=10:30", "10:30", "--at=23:59:59", "--aspect=16:9", "pkg@1.2.3", "svc@2",
 		"backup.tar.gz", "report.txt", "config.yaml", "--output=notes.md",
-		// #77c0007e: a filename in a non-Latin locale keeps its ASCII
+		// A filename in a non-Latin locale keeps its ASCII
 		// extension; that is not a script mix inside one word.
 		"\u043e\u0442\u0447\u0451\u0442.pdf", "見積書.pdf", "\u043e\u0442\u0447\u0451\u0442-v2.pdf", "--output=\u0434\u0430\u043d\u043d\u044b\u0435.csv", "報告.2024.xlsx", "\u041e\u0422\u0427\u0401\u0422.PDF",
 	} {

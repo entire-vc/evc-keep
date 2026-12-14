@@ -43,7 +43,17 @@ func TestTransferRowsRoundTripAcrossDatabases(t *testing.T) {
 	run := strings.ToUpper(strings.ReplaceAll(uuid.NewString(), "-", ""))
 	transferfixture.Seed(t, ctx, src, a, run[:7]+"A")
 	transferfixture.Seed(t, ctx, src, b, run[7:14]+"B")
+	if _, err := src.Exec(ctx, `UPDATE secrets SET expires_at='2035-01-02T03:04:05Z',rotate_every=3600 WHERE org_id=$1`, a); err != nil {
+		t.Fatal("set transfer lifetime metadata")
+	}
+	// The integration restriction must survive transfer even though tokens do not.
+	if _, err := src.Exec(ctx, `UPDATE agents SET integration_profile='bb-plugin' WHERE org_id=$1`, a); err != nil {
+		t.Fatal("set integration profile")
+	}
 	got := readRowsOf(t, ctx, src, a)
+	if len(got.Agents) != 1 || got.Agents[0].IntegrationProfile != "bb-plugin" {
+		t.Fatal("transfer lost the integration restriction")
+	}
 
 	// Positive control: every copied table has rows, so an empty comparison
 	// cannot pass. Foreign rows of org b must not appear in a's snapshot.

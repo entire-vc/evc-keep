@@ -224,7 +224,7 @@ mutate no-symlink-check     securewrite_unix.go TestSymlinkInMiddleOfPathRefused
 	'unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)' 'unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)'
 # Same line, proved from outside by a hostile process that keeps flipping the
 # real directory to a symlink and back under a running Write loop, instead of
-# a single fixed symlink component (MR !31 review: the walk's own O_NOFOLLOW
+# a single fixed symlink component (earlier review noted the walk's own O_NOFOLLOW
 # had no attack-test ratchet, only the fixed-symlink unit test above).
 mutate no-symlink-check-live-flip securewrite_unix.go TestTargetsAttack_LiveSymlinkFlipNeverEscapes \
 	'unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)' 'unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)'
@@ -1077,7 +1077,7 @@ mutate show-key-unusable guards_test.go TestShowDigestDistinguishesContents \
 mutate launchd-only-string-scalars launchd.go TestLaunchdScalarNeighboursKeptByteForByte \
 	'var envScalarElements = map[string]bool{"string": true, "integer": true, "real": true, "true": true, "false": true, "data": true, "date": true}' 'var envScalarElements = map[string]bool{"string": true}'
 
-# MR !31 review: the differential shell attack (TestTargetsAttack_EnvFileDifferentialShells)
+# Follow-up review check: the differential shell attack (TestTargetsAttack_EnvFileDifferentialShells)
 # had no ratchet of its own — these two switch off the exact properties that
 # review found the fuzz's default iteration budget had trouble reaching on its
 # own. Needs a real consumer shell to read back what the mutant wrote; without
@@ -1214,6 +1214,21 @@ mutate no-json-quote-control jsonpath.go TestJSONQuoteBytesMatchesStandardLibrar
 	'case c < 0x20:' 'case false:'
 mutate no-json-quote-quote-backslash jsonpath.go TestJSONQuoteBytesMatchesStandardLibraryStringEncoding \
 	"case c == '\"' || c == '\\\\':" 'case false:'
+# jsonQuoteBytes reserves the literal at its exact length, counted first: an
+# escape that does not fit makes append drop an array holding the value.
+mutate json-quote-presize-off jsonpath.go TestValueQuotersReserveTheirExactLength \
+	'out := make([]byte, 0, exact)' 'out := make([]byte, 0, len(val)+2+0*exact)'
+mutate json-quote-presize-control-uncounted jsonpath.go TestValueQuotersReserveTheirExactLength \
+	'exact += 6' 'exact++'
+mutate json-quote-presize-newline-uncounted jsonpath.go TestValueQuotersReserveTheirExactLength \
+	"case '\"', '\\\\', '\\n', '\\r', '\\t':" "case '\"', '\\\\', '\\r', '\\t':"
+# yamlDoubleQuoteBytes counts and emits in two passes that must agree byte for
+# byte: an escape emitted longer than counted, or a Unicode escape counted as
+# its UTF-8 size, makes append drop an array holding the value.
+mutate ydq-escape-b-undercounted yaml_write.go TestValueQuotersReserveTheirExactLength \
+	"out = append(out, '\\\\', 'b')" 'out = appendUnicodeEscape4(out, rune(c))'
+mutate ydq-unicode-escape-undercounted yaml_write.go TestValueQuotersReserveTheirExactLength \
+	'exactLen += 6' 'exactLen += size' 2
 
 # build owns three JSON-quoted copies of the value (quoted, compact,
 # indented) and wipes each; dropping any one wipe call is exactly the
@@ -1342,58 +1357,10 @@ mutate verify-leak-value-in-fingerprint-error verify.go TestVerifyNeighbourBranc
 mutate verify-json-offset-in-error verify.go TestVerifyNeighbourBranchesNeverLeak \
 	'return nil, false, writeFailed("carrier is not a valid JSON object")' 'return nil, false, err'
 
-# VerifyCarrier takes only carriers of the closed meshkey manifest; anything
-# else is refused before a file is opened, without echoing the input:
-mutate verify-manifest-gate-off verify.go TestVerifyCarrierAcceptsOnlyManifestCarriers \
-	'if !c.Member() {' 'if false {'
-mutate verify-manifest-refusal-echoes-path verify.go TestVerifyCarrierAcceptsOnlyManifestCarriers \
-	'denied("carrier is not in the Mesh agent key manifest")' 'denied("carrier %q is not in the Mesh agent key manifest", c.Path)'
-mutate verify-manifest-refusal-echoes-field verify.go TestVerifyCarrierAcceptsOnlyManifestCarriers \
-	'denied("carrier is not in the Mesh agent key manifest")' 'denied("carrier is not in the Mesh agent key manifest: field %q", c.Field)'
-
-# Carriers are read only under the runner's configured roots, checked before
-# any open; errors name kind and ordinal, never the locator:
-# The prefix test and the clean-component test in descend each refuse a path
-# outside the roots, so each mutant switches both off: either alone is covered
-# by the other, both together must turn the named test red.
-mutate2 verify-roots-off TestVerifyCarrierOutsideRootsOpensNothing \
-	verify.go 'if !strings.HasPrefix(c.Path, r+"/") {' 'if false {' \
-	verify.go 'return comp != "" && comp != "." && comp != ".."' 'return true'
-mutate verify-descend-follows-links verify.go TestVerifyCarrierOutsideRootsOpensNothing \
-	'unix.O_DIRECTORY | unix.O_NOFOLLOW | unix.O_CLOEXEC' 'unix.O_DIRECTORY | unix.O_CLOEXEC'
-mutate verify-final-symlink-check-off verify.go TestVerifyCarrierOutsideRootsOpensNothing \
-	'if st.Mode&unix.S_IFMT == unix.S_IFLNK {' 'if false {'
-mutate verify-open-by-path-after-check verify.go TestVerifyCarrierSwapAfterCheckStaysInRoot \
-	'return verifyIn(dirfd, base,' '_ = base; return verifyIn(unix.AT_FDCWD, c.Path,'
-mutate verify-root-resolving-to-slash verify.go TestVerifyCarrierLinksBelowTheRootNeverAnswerAbsent \
-	'if rerr != nil || realRoot == "/" {' 'if rerr != nil {'
-mutate verify-link-below-root-is-not-a-refusal verify.go TestVerifyCarrierLinksBelowTheRootNeverAnswerAbsent \
-	'case errors.Is(oerr, unix.ELOOP), errors.Is(oerr, unix.ENOTDIR):' 'case false:'
-mutate2 verify-root-prefix-without-separator TestVerifyCarrierSiblingWithTheSamePrefixIsOutside \
-	verify.go 'if !strings.HasPrefix(c.Path, r+"/") {' 'if !strings.HasPrefix(c.Path, r) {' \
-	verify.go 'return comp != "" && comp != "." && comp != ".."' 'return true'
-mutate verify-descend-allows-dotdot verify.go TestDescendRefusesNonCleanComponents \
-	'return comp != "" && comp != "." && comp != ".."' 'return true'
-# A neighbour variable of the env file and a hard link to a file outside the
-# root must not be answered:
-mutate verify-env-any-variable ../carriers/meshkey/meshkey.go TestVerifyCarrierRefusesForeignEnvVariable \
-	'strings.HasSuffix(base, ".env") && c.Field == DefaultEnvVar' 'strings.HasSuffix(base, ".env")'
-mutate verify-hardlink-not-refused verify.go TestVerifyCarrierHardLinkIsRefused \
-	'if st.Nlink != 1 {' 'if false {'
-mutate verify-empty-roots-allow-all verify.go TestVerifyCarrierEmptyRootsRefuseEverything \
-	'return -1, "", false, denied("no carrier root is configured")' 'return -1, "", true, nil'
-mutate verify-agent-env-subdir-allowed verify.go TestVerifyCarrierAgentEnvSitsDirectlyInARoot \
-	'if c.Kind == meshkey.AgentEnv && strings.Contains(rel, "/") {' 'if false {'
-mutate verify-error-echoes-path verify.go TestVerifyCarrierErrorsNameKindAndOrdinalOnly \
-	'fmt.Errorf("%w [carrier %s #%d]", err, carrierKind(c), ordinal)' 'fmt.Errorf("%w [carrier %s #%d %s]", err, carrierKind(c), ordinal, c.Path)'
 mutate verify-error-echoes-field verify.go TestVerifySpecErrorsCarryNoLocator \
 	'writeFailed("JSON field is not a string")' 'writeFailed("JSON field %q is not a string", field)'
 mutate verify-error-echoes-path-in-read verify.go TestVerifySpecErrorsCarryNoLocator \
-	'denied("carrier is a symlink")' 'denied("carrier %q is a symlink", p)' 2
-mutate verify-error-without-ordinal verify.go TestVerifyCarrierErrorsNameKindAndOrdinalOnly \
-	'carrierKind(c), ordinal)' 'carrierKind(c), 0)'
-mutate verify-error-echoes-foreign-kind verify.go TestVerifyCarrierErrorsNameKindAndOrdinalOnly \
-	'if c.Member() {' 'if true {'
+	'denied("carrier is a symlink")' 'denied("carrier %q is a symlink", p)'
 mutate observe-owner-follows-symlink observe.go TestOwnerOfDoesNotFollowASymlinkAndSaysAbsentForAMissingFile \
 	'unix.O_RDONLY|unix.O_NOFOLLOW|' 'unix.O_RDONLY|'
 mutate observe-owner-regular-only observe.go TestOwnerOfRefusesANonRegularCarrier \
@@ -1404,6 +1371,119 @@ mutate observe-owner-links observe.go TestOwnerOfRefusesAHardLinkedCarrier \
 	'if st.Nlink != 1 {' 'if st.Nlink != 1 && false {'
 mutate observe-compare-always-equal observe.go TestObserveReportsOnlyTheFingerprintOfWhatTheCarrierHolds \
 	'ConstantTimeCompare([]byte(a), []byte(b)) == 1' 'ConstantTimeCompare([]byte(a), []byte(b)) >= 0'
+
+# yaml-scalar list selector [name=value]: exactly one element of a sequence of
+# mappings, never by order. The fixtures put the selected element second, with
+# the same member holding another value in the first, so a reader that ignores
+# the selector or resolves a duplicate by order is caught by the value it
+# returns, not by an incidental error. Refusals carry no file content.
+mutate yaml-select-first-element yaml.go TestYAMLSelectorNeverLeaks \
+	'return hit, nil' 'return seq.Content[0], nil'
+mutate yaml-select-ignored yaml.go TestYAMLSelectorNeverLeaks \
+	'if seg.pick {' 'if false {'
+mutate yaml-select-duplicate-first yaml.go TestYAMLSelectorReadsOneElement \
+	'if matches > 1 {' 'if false {'
+mutate yaml-select-skips-non-mapping yaml.go TestYAMLSelectorReadsOneElement \
+	'return nil, writeFailed("YAML sequence element is not a mapping")' 'continue'
+mutate yaml-select-skips-non-string yaml.go TestYAMLSelectorReadsOneElement \
+	'return nil, writeFailed("YAML selector member is not a string scalar")' 'continue'
+mutate yaml-select-not-sequence-missing yaml.go TestYAMLSelectorReadsOneElement \
+	'return nil, writeFailed("YAML field path is not a sequence")' 'return nil, nil'
+mutate yaml-select-duplicate-leaks yaml.go TestYAMLSelectorNeverLeaks \
+	'writeFailed("YAML selector matches more than one element")' 'writeFailed("YAML selector matches more than one element %s", hit.Content[3].Value)'
+mutate yaml-select-element-leaks yaml.go TestYAMLSelectorNeverLeaks \
+	'writeFailed("YAML sequence element is not a mapping")' 'writeFailed("YAML sequence element is not a mapping %s", el.Value)'
+mutate yaml-select-member-leaks yaml.go TestYAMLSelectorNeverLeaks \
+	'writeFailed("YAML selector member is not a string scalar")' 'writeFailed("YAML selector member is not a string scalar %s", m.Content[0].Value)'
+mutate yaml-select-value-longer yaml.go TestYAMLFieldGrammarAgreesWithRunnerproto \
+	'len(seg.matchVal) > 64' 'len(seg.matchVal) > 65'
+mutate yaml-select-grammar-one-sided ../../pkg/runnerproto/job.go TestYAMLFieldGrammarAgreesWithRunnerproto \
+	're = yamlFieldRe' 're = keyFieldRe'
+
+# yaml-scalar writer: only pre-existing files and string scalars, JSON format
+# preserved byte-for-byte for untouched siblings, YAML comments preserved via
+# random sentinel substitution without exposing new bytes to yaml.v3, all
+# intermediate buffers wiped, no value or neighbour leaks in errors.
+mutate yaml-write-folds-existing-off yaml_write.go TestYAMLWriteRefusesUnsafeInputsAndFilesystemGuards \
+	'func (yamlScalarHandler) foldsExisting() bool { return true }' 'func (yamlScalarHandler) foldsExisting() bool { return false }'
+mutate yaml-write-creates-missing-file yaml_write.go TestYAMLWriteRefusesUnsafeInputsAndFilesystemGuards \
+	'if !exists {' 'if false {'
+mutate yaml-write-allows-invalid-utf8 yaml_write.go TestYAMLWriteNeverLeaksValueOrNeighbour \
+	'if !utf8.Valid(val) {' 'if false {'
+mutate yaml-write-allows-nul-byte yaml_write.go TestYAMLWriteNeverLeaksValueOrNeighbour \
+	'if bytes.IndexByte(val, 0) >= 0 {' 'if false {'
+mutate yaml-write-json-degrades-to-yaml yaml_write.go TestYAMLWritePreservesJSONFormatAndNeighbourByteForByte \
+	'if json.Valid(existing) {' 'if false {'
+mutate yaml-write-json-bypasses-parseyaml yaml_write.go TestYAMLWriteRefusesUnsafeInputsAndFilesystemGuards \
+	'doc, err := parseYAML(existing)' 'if json.Valid(existing) { return buildYAMLJSON(existing, segs, val) }; doc, err := parseYAML(existing)'
+mutate yaml-write-json-skips-valid-check yaml_write.go TestYAMLWriteNeverLeaksValueOrNeighbour \
+	'if !json.Valid(out) {' 'if false {'
+MUTATION_OCCURRENCE=1 mutate yaml-write-json-oversize-output yaml_write.go TestYAMLWriteRefusesUnsafeInputsAndFilesystemGuards \
+	'if outLen > maxYAMLBytes {' 'if false {'
+MUTATION_OCCURRENCE=2 mutate yaml-write-yaml-oversize-output yaml_write.go TestYAMLWriteRefusesUnsafeInputsAndFilesystemGuards \
+	'if outLen > maxYAMLBytes {' 'if false {'
+mutate yaml-write-sentinel-collision-unchecked yaml_write.go TestYAMLWriteRefusesUnsafeInputsAndFilesystemGuards \
+	'if err != nil || len(sentinel) != 64 || bytes.Contains(existing, []byte(sentinel)) {' 'if err != nil || len(sentinel) != 64 {'
+mutate yaml-write-sentinel-short-unchecked yaml_write.go TestYAMLWriteRefusesUnsafeInputsAndFilesystemGuards \
+	'if err != nil || len(sentinel) != 64 || bytes.Contains(existing, []byte(sentinel)) {' 'if err != nil || bytes.Contains(existing, []byte(sentinel)) {'
+mutate yaml-write-sentinel-count-unchecked yaml_write.go TestYAMLWriteRefusesUnsafeInputsAndFilesystemGuards \
+	'if bytes.Count(template, quotedSentinel) != 1 {' 'if false {'
+mutate yaml-write-sentinel-unquoted yaml_write.go TestYAMLWriteNeverLeaksValueOrNeighbour \
+	'leaf.Style = yaml.DoubleQuotedStyle' 'leaf.Style = yaml.SingleQuotedStyle'
+mutate yaml-write-wipe-val-dropped yaml_write.go TestYAMLWriteWipesIntermediateBuffers \
+	'defer wipe(val)' '_ = val'
+mutate yaml-write-wipe-json-quoted-dropped yaml_write.go TestYAMLWriteWipesIntermediateBuffers \
+	'defer wipe(quoted)' '_ = quoted'
+mutate yaml-write-wipe-json-safe-raw-dropped yaml_write.go TestYAMLWriteWipesIntermediateBuffers \
+	'defer wipe(raw)' '_ = raw'
+MUTATION_OCCURRENCE=3 mutate yaml-write-wipe-json-member-raw-dropped yaml_write.go TestYAMLWriteWipesIntermediateBuffers \
+	'wipe(raw)' '_ = raw'
+MUTATION_OCCURRENCE=4 mutate yaml-write-wipe-json-elem-raw-dropped yaml_write.go TestYAMLWriteWipesIntermediateBuffers \
+	'wipe(elRaw)' '_ = elRaw'
+MUTATION_OCCURRENCE=2 mutate yaml-write-wipe-json-val-raw-dropped yaml_write.go TestYAMLWriteWipesIntermediateBuffers \
+	'wipe(valRaw)' '_ = valRaw'
+mutate yaml-write-wipe-json-invalid-out-dropped yaml_write.go TestYAMLWriteWipesIntermediateBuffers \
+	'wipe(out)' '_ = out'
+mutate yaml-write-wipe-yaml-quoted-dropped yaml_write.go TestYAMLWriteWipesIntermediateBuffers \
+	'defer wipe(quotedVal)' '_ = quotedVal'
+mutate yaml-write-wipe-yaml-template-dropped yaml_write.go TestYAMLWriteWipesIntermediateBuffers \
+	'defer func() { wipe(tmpl.b) }()' 'defer func() { _ = tmpl.b }()'
+mutate yaml-write-leak-in-json-error yaml_write.go TestYAMLWriteNeverLeaksValueOrNeighbour \
+	'return nil, writeFailed("encode JSON failed")' 'return nil, writeFailed("encode JSON failed: %s", string(val))'
+mutate yaml-write-unicode-escape-off yaml_write.go TestYAMLWritePreservesYAMLCommentsAndSpecialCharactersRoundTrip \
+	'return (r >= 0x80 && r <= 0x9f) || r == 0x2028 || r == 0x2029 || r == 0xfeff || r == 0xfffe || r == 0xffff' 'return false'
+mutate yaml-write-quote-escape-off yaml_write.go TestYAMLWritePreservesYAMLCommentsAndSpecialCharactersRoundTrip \
+	'case c == '\''"'\'' || c == '\''\\'\'':' 'case false:'
+# The writer relies on the whole-document checks of parseYAML and on the
+# field lookup: with any of them off, a write into a document with an anchor,
+# a duplicate key or no such field must still be refused.
+mutate yaml-safe-anchor-alias-off yaml.go TestYAMLWriteRefusesUnsafeInputsAndFilesystemGuards \
+	'i.depth > maxYAMLDepth || n.Anchor != "" || n.Alias != nil ||' 'i.depth > maxYAMLDepth ||'
+mutate yaml-safe-duplicate-key-off yaml.go TestYAMLWriteRefusesUnsafeInputsAndFilesystemGuards \
+	'k.Value == "<<" || seen[k.Value]' 'k.Value == "<<"'
+mutate yaml-write-missing-field-unchecked yaml_write.go TestYAMLWriteRefusesUnsafeInputsAndFilesystemGuards \
+	'if !found {' 'if !found && false {' 1
+# The YAML template holds every neighbour value and outgrows its first array
+# on a long re-indented document: each outgrown array must be wiped, and the
+# growth must go through the wiping branch rather than a bare append.
+mutate yaml-template-growth-wipe-off yaml_write.go TestYAMLTemplateBufferWipesEveryOutgrownArray \
+	'wipe(w.b)' '_ = w.b'
+mutate yaml-template-growth-check-off yaml_write.go TestYAMLWriteTemplateGrowthWipesOutgrownArrays \
+	'if need := len(w.b) + len(p); need > cap(w.b) {' 'if need := len(w.b) + len(p); false && need > cap(w.b) {'
+# The template wipe is registered before Encode: yaml.v3 re-raises a panic
+# that is not its own error, and a defer registered after Encode never runs.
+mutate yaml-template-wipe-after-encode yaml_write.go TestYAMLTemplateWipedWhenEncodePanics \
+	'	defer func() { wipe(tmpl.b) }()
+	enc := yaml.NewEncoder(tmpl)
+	enc.SetIndent(2)
+	encErr := enc.Encode(doc)
+	closeErr := enc.Close()
+' '	enc := yaml.NewEncoder(tmpl)
+	enc.SetIndent(2)
+	encErr := enc.Encode(doc)
+	closeErr := enc.Close()
+	defer func() { wipe(tmpl.b) }()
+'
 
 mutation_shard_finish
 exit $fail

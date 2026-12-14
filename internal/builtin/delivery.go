@@ -19,7 +19,7 @@ var ErrDeliveryMaterial = errors.New("builtin: runner material unavailable")
 // The caller owns and wipes value and key; this function retains neither.
 // External providers receive only the fingerprint key, never a server value.
 func SealRunnerMaterial(j runnerproto.Job, recipient []byte, value secret.Value, key fingerprint.Key) (runnerproto.ValueEnvelope, error) {
-	if j.Validate() != nil || !j.NeedsValue() {
+	if j.Validate() != nil || !j.NeedsValue() || j.Exec.HasVersionPair() {
 		return runnerproto.ValueEnvelope{}, ErrDeliveryMaterial
 	}
 	parsed, err := fingerprint.Parse(j.ExpectedFingerprint)
@@ -36,6 +36,11 @@ func SealRunnerMaterial(j runnerproto.Job, recipient []byte, value secret.Value,
 			return runnerproto.ValueEnvelope{}, ErrDeliveryMaterial
 		}
 	}
+	return sealRunnerMaterial(j, recipient, value, key)
+}
+
+func sealRunnerMaterial(j runnerproto.Job, recipient []byte, value secret.Value, key fingerprint.Key) (runnerproto.ValueEnvelope, error) {
+	var err error
 	env := runnerproto.ValueEnvelope{JobID: j.JobID}
 	fingerprint.ExposeKey(key, func(raw []byte) {
 		if len(raw) != fingerprint.KeySize {
@@ -59,9 +64,9 @@ func SealRunnerMaterial(j runnerproto.Job, recipient []byte, value secret.Value,
 // OpenRunnerMaterial is the runner's side of SealRunnerMaterial: it opens both
 // envelopes with the runner's registered delivery key, each under its own
 // info string, and returns the value and the fingerprint key. It does not
-// compare the value with the job's fingerprint; the caller must, before the
-// value is written anywhere. The caller wipes both results. Errors never
-// carry input.
+// compare a single value with the job's fingerprint; the caller must.
+// For a version pair it returns the ordered JSON bundle after checking both
+// fingerprints. The caller wipes both results. Errors never carry input.
 func OpenRunnerMaterial(j runnerproto.Job, recipient *ecdh.PrivateKey, env runnerproto.ValueEnvelope) (secret.Value, fingerprint.Key, error) {
 	parsed, err := fingerprint.Parse(j.ExpectedFingerprint)
 	if recipient == nil || err != nil || j.Validate() != nil || !j.NeedsValue() || env.JobID != j.JobID {
@@ -78,7 +83,7 @@ func OpenRunnerMaterial(j runnerproto.Job, recipient *ecdh.PrivateKey, env runne
 	}
 	rawValue, err := openRunnerBytes(recipient, runnerproto.Info(j), env.Sealed)
 	defer clear(rawValue)
-	if err != nil {
+	if err != nil || (j.Exec.HasVersionPair() && !checkVersionPair(j, key, rawValue)) {
 		key.Wipe()
 		return secret.Value{}, fingerprint.Key{}, ErrDeliveryMaterial
 	}

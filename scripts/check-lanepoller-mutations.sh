@@ -63,7 +63,7 @@ mutate exit-code-ignored 't=edit(s, "	if err != nil || code != 0 {\n		return Res
 mutate unrecognised-output-ok 't=edit(s, "	return ResultFailed // exit 0 with unrecognised output", "	return ResultOK // exit 0 with unrecognised output")'
 mutate follow-redirects 't=edit(s, "	cfg.HTTP.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }\n", "")'
 mutate loop-stops-on-error 't=edit(s, "			p.cfg.Log.Warn(\"poll failed\", \"err\", err.Error())\n", "			p.cfg.Log.Warn(\"poll failed\", \"err\", err.Error())\n			return\n")'
-mutate env-inherited 't=edit(s, "	cmd.Env = []string{\"PATH=/usr/bin:/bin:/opt/homebrew/bin\", \"HOME=\" + homeOf()}\n", "")'
+mutate env-inherited 't=edit(s, "	cmd.Env = []string{\"PATH=\" + execPATH(), \"HOME=\" + homeOf()}\n", "")'
 mutate script-relative-accepted 't=edit(s, "	if !filepath.IsAbs(cfg.Script) || filepath.Clean(cfg.Script) != cfg.Script {", "	if filepath.IsAbs(\"\") {")'
 mutate server-fields-unshaped 't=edit(s, "	if ok(v) {", "	if ok != nil {")'
 mutate claim-token-unchecked 't=edit(s, "	if !tokRe.MatchString(r.ClaimToken) {", "	if false {")'
@@ -78,6 +78,7 @@ mutate bearer-header-dropped 't=edit(s, "	req.Header.Set(\"Authorization\", \"Be
 src=plugins/mesh/cmd/keep-lane-poller/main.go
 mutate token-file-group-readable 't=edit(s, "fi.Mode().Perm()&^0o600 != 0", "fi.Mode().Perm()&0o007 != 0")'
 mutate token-file-owner-exec 't=edit(s, "fi.Mode().Perm()&^0o600 != 0", "fi.Mode().Perm()&0o077 != 0")'
+mutate token-file-symlink-followed 't=edit(s, "syscall.O_NOFOLLOW|", "")'
 mutate token-file-error-echoes-content 't=edit(s, "return \"\", fmt.Errorf(\"token file must be a single KEEP_POLLER_TOKEN=<token> line or the bare token\")", "return \"\", fmt.Errorf(\"token file must be a single KEEP_POLLER_TOKEN=<token> line or the bare token, got %q\", c)")'
 mutate started-logs-token 't=edit(s, "log.Info(\"started\", \"lanes\"", "log.Info(\"started\", \"token\", token, \"lanes\"")'
 exit $fail

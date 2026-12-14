@@ -47,13 +47,36 @@ through the Mesh agent-keys API, lays it out on the carriers, checks each
 carrier's fingerprint, and revokes the old key only after every carrier
 confirmed. A failed carrier keeps the old key and opens an incident.
 
-Three variables, all or none (a part set stops the start):
+The URL and the bindings file come together with a token, or none of the
+settings is set; anything less stops the start:
 
 | Variable | Meaning |
 |---|---|
-| `KEEP_MESH_ROTATE_URL` | base address of the Mesh whose agent keys are rotated (https, or http to loopback) |
-| `KEEP_MESH_ROTATE_TOKEN_FILE` | absolute path, regular file, mode `0600`, holding the service token with the `agent_key:rotate` right; read on every call |
+| `KEEP_MESH_ROTATE_URL` | base address of the Mesh whose agent keys are rotated (https, or http to loopback); in sealed mode it must have the same origin (scheme, host, port) as `KEEP_MESH_SELF_ROTATE_URL`, otherwise the start is refused |
 | `KEEP_MESH_ROTATE_BINDINGS` | regular file, JSON `{"<secret id>": "<agent id>"}`, canonical lowercase UUIDs only; read on every call |
+| `KEEP_MESH_ROTATE_TOKEN_FILE` | optional; absolute path, regular file, mode `0600`, holding the service token with the `agent_key:rotate` right; read on every call |
+
+Where the token comes from:
+
+- **Sealed (production).** Leave `KEEP_MESH_ROTATE_TOKEN_FILE` unset. The
+  agent-keys calls carry the `ext_` token of the Keep service account sealed
+  in Keep (`KEEP_MESH_SELF_ROTATE_ORG_ID`, with self-rotation on
+  (`KEEP_MESH_SELF_ROTATE`) or seal-only; see [mesh-service-account.md](mesh-service-account.md)). It is
+  unsealed on every call and never cached, so after a self-rotation the next
+  call already uses the new token. Without a sealed store, or with a store
+  that holds no token after the bootstrap, the server refuses to start.
+  `KEEP_MESH_SELF_ROTATE_URL` is required in this mode, seal-only included,
+  and `KEEP_MESH_ROTATE_URL` must have its origin: the service token goes
+  only to the Mesh it belongs to. Both host names must be ASCII (write an
+  internationalised name in its `xn--` form) without an IPv6 zone. A
+  missing variable, a non-ASCII host, a zone or another origin refuses the
+  start; the message names the variables, not their values. The
+  check compares two environment variables, so it catches one mistaken or
+  substituted address, not someone who sets the whole environment.
+- **Token file (stand, testbed).** `KEEP_MESH_ROTATE_TOKEN_FILE` set: the file
+  is the token, and wins over a sealed store. A copy of the sealed token in a
+  file goes stale at the next self-rotation; do not use this mode in
+  production.
 
 A secret that is not in the bindings file keeps the generated value and is
 never sent to Mesh. An unreadable bindings file fails the run closed. The core

@@ -307,5 +307,19 @@ mutate classlock-same-level-only internal/tenancy/resolve.go \
 	'candidate, candidateFound, err = r.deepestDefinition(ctx, org, chain, scopeIDs, name, i)' \
 	'candidate, candidateFound, err = r.deepestDefinition(ctx, org, chain[i:i+1], scopeIDs[i:i+1], name, 0)' 'TestResolve_OverrideLocks'
 
+# The interval validator must classify bad metadata before the SQL constraint.
+# No local variable is left behind when the guard becomes a complete no-op.
+mutate expiry-interval-unchecked internal/catalog/catalog.go \
+	'if in.RotateEvery != nil && (*in.RotateEvery <= 0 || *in.RotateEvery > 2147483647) {' \
+	'if false {' 'TestSecretExpiryInterval'
+
+mutate expiry-interval-unbounded internal/catalog/catalog.go \
+	'if in.RotateEvery != nil && (*in.RotateEvery <= 0 || *in.RotateEvery > 2147483647) {' \
+	'if in.RotateEvery != nil && *in.RotateEvery <= 0 {' 'TestSecretExpiryInterval'
+
+mutate expiry-wrong-version-base internal/tenancy/secret_expiry.go \
+	'(SELECT v.created_at FROM secret_versions v' \
+	'(SELECT secrets.created_at FROM secret_versions v' 'TestSecretExpiryInterval'
+
 mutation_shard_finish
 exit "$fail"

@@ -19,7 +19,8 @@ var (
 	closedSecretsColumns = []string{
 		"id", "org_id", "scope_level", "scope_id", "name", "class", "type",
 		"store_id", "provider_ref", "description", "status", "created_at", "updated_at",
-		"deployed_version", // a provider version label, the version laid out (00030)
+		"deployed_version",           // a provider version label, the version laid out (00030)
+		"expires_at", "rotate_every", // lifetime metadata, seconds (00084)
 	}
 	closedSecretVersionsColumns = []string{
 		"id", "org_id", "secret_id", "provider_version", "fingerprint", "length", "disabled", "created_at",

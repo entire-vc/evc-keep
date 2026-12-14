@@ -400,8 +400,50 @@ func TestDirFsyncFailureReported(t *testing.T) {
 	defer func() { fsyncFD = old }()
 	p := filepath.Join(realDir(t), "x")
 	u, g := noAgents()
-	if _, err := Write(target(runnerproto.TargetFile, p, ""), newValue("v"), u, g, testFPKey(t)); err == nil {
+	_, err := Write(target(runnerproto.TargetFile, p, ""), newValue("v"), u, g, testFPKey(t))
+	if err == nil {
 		t.Fatal("directory fsync failure ignored")
+	}
+	if !errors.Is(err, ErrUnconfirmed) {
+		t.Fatalf("post-rename directory fsync failure = %v, want ErrUnconfirmed", err)
+	}
+	if errors.Is(err, ErrWrite) {
+		t.Fatalf("post-rename directory fsync failure wrapped ErrWrite: %v", err)
+	}
+	if got := string(mustReadFile(t, p)); got != "v" {
+		t.Fatalf("target content after post-rename directory fsync failure = %q, want %q", got, "v")
+	}
+}
+
+func TestDirFsyncFailureAfterRenameReturnsErrUnconfirmed(t *testing.T) {
+	dir := realDir(t)
+	p := filepath.Join(dir, "target")
+	mustWriteFile(t, p, []byte("OLD-VALUE\n"), 0o600)
+
+	orig := fsyncFD
+	t.Cleanup(func() { fsyncFD = orig })
+	calls := 0
+	fsyncFD = func(fd int) error {
+		calls++
+		if calls == 2 {
+			return unix.EIO
+		}
+		return orig(fd)
+	}
+
+	u, g := noAgents()
+	_, err := Write(target(runnerproto.TargetFile, p, ""), newValue("NEW-VALUE"), u, g, testFPKey(t))
+	if !errors.Is(err, ErrUnconfirmed) {
+		t.Fatalf("err = %v, want ErrUnconfirmed", err)
+	}
+	if errors.Is(err, ErrWrite) {
+		t.Fatalf("err must not wrap ErrWrite after Renameat succeeded: %v", err)
+	}
+	if calls != 2 {
+		t.Fatalf("fsync calls = %d, want 2 (temp file + parent dir)", calls)
+	}
+	if got := string(mustReadFile(t, p)); got != "NEW-VALUE" {
+		t.Fatalf("disk content = %q, want NEW-VALUE", got)
 	}
 }
 

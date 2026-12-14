@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/entire-vc/evc-keep/internal/api"
+	"github.com/entire-vc/evc-keep/internal/carriers"
 	"github.com/entire-vc/evc-keep/internal/catalog"
 	"github.com/entire-vc/evc-keep/internal/config"
 	"github.com/entire-vc/evc-keep/internal/deployment"
@@ -31,7 +32,7 @@ import (
 // With KEEP_MESH_WORKSPACE_ID the plugin gets a source of the actor token
 // sealed in vault at that workspace's install; with KEEP_MESH_TOKEN_FILE it
 // gets none and reads its file.
-func wireMeshGate(ctx context.Context, cfg config.Config, opts Options, pool *pgxpool.Pool, vault gateVault, dep *deployment.Repo, rot api.RotationService, logger *slog.Logger) (*meshgate.Service, error) {
+func wireMeshGate(ctx context.Context, cfg config.Config, opts Options, pool *pgxpool.Pool, vault gateVault, dep *deployment.Repo, rot api.RotationService, car *carriers.Service, logger *slog.Logger) (*meshgate.Service, error) {
 	if !cfg.MeshExtension {
 		return nil, nil
 	}
@@ -58,8 +59,12 @@ func wireMeshGate(ctx context.Context, cfg config.Config, opts Options, pool *pg
 			logger.Info("mesh gate on: actor token from " + from)
 		}
 	}
-	gates := meshgate.New(meshgate.NewPG(pool), deployment.GateApprovals{Src: gateSource{dep: dep, rot: rot}}, cards, logger).
-		WithApprovers(gateApprovers{ir: identity.NewRepo(pool)})
+	src := gateSource{dep: dep, rot: rot}
+	if car != nil { // a nil *Service in the interface would not be nil
+		src.car = car
+	}
+	gates := meshgate.New(meshgate.NewPG(pool), deployment.GateApprovals{Src: src}, cards, logger).
+		WithApprovers(gateApprovers{ir: identity.NewRepo(pool)}).WithConsoleURL(cfg.PublicURL)
 	if cards == nil {
 		return gates, nil
 	}
@@ -73,6 +78,9 @@ func wireMeshGate(ctx context.Context, cfg config.Config, opts Options, pool *pg
 	}
 	if ok {
 		svc.WithConfirmer(conf)
+	}
+	if car != nil {
+		car.WithConfirmer(conf)
 	}
 	every := cfg.MeshGate.SweepEvery
 	if opts.SweepEvery > 0 {

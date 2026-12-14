@@ -97,6 +97,7 @@ var classMessages = map[string]string{
 	"deployment_not_confirmed": "deployment not confirmed",
 	"revoke_pending":           "revoke pending",
 	"provider_ref_in_use":      "provider reference already in use in this store",
+	"approval_required":        "approval by another admin required",
 }
 
 // staticMessage returns the local text for a server error class; a class

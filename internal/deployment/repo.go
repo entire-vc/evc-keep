@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/entire-vc/evc-keep/internal/audit"
@@ -23,6 +24,7 @@ import (
 var (
 	ErrUnavailable         = errors.New("deployment: unavailable")
 	ErrNotFound            = errors.New("deployment: reference unavailable")
+	ErrRunnerUnavailable   = fmt.Errorf("%w: runner unavailable", ErrNotFound)
 	ErrConflict            = errors.New("deployment: request id conflict")
 	ErrUnsupportedProvider = errors.New("deployment: provider unsupported for runner delivery")
 )
@@ -38,10 +40,11 @@ type Journal interface {
 }
 
 type Repo struct {
-	pool    *pgxpool.Pool
-	journal Journal
-	trust   TrustLookup
-	confirm Confirmer
+	pool         *pgxpool.Pool
+	journal      Journal
+	trust        TrustLookup
+	confirm      Confirmer
+	versionPairs registry.ExecVersionPairPolicy
 }
 
 // WithConfirmer makes every new approval wait for a person's card too: the
@@ -49,6 +52,12 @@ type Repo struct {
 // fails the request. Nil (the default) asks nobody outside Keep.
 func (r *Repo) WithConfirmer(c Confirmer) *Repo {
 	r.confirm = c
+	return r
+}
+
+// WithExecVersionPairPolicy sets the server opt-in for version pair requests.
+func (r *Repo) WithExecVersionPairPolicy(policy registry.ExecVersionPairPolicy) *Repo {
+	r.versionPairs = policy
 	return r
 }
 
@@ -85,6 +94,8 @@ type Request struct {
 	RequestID string
 	Target    runnerproto.Target
 	Actor     audit.Actor
+	// SessionRef is client-asserted correlation metadata, excluded from authority and binding.
+	SessionRef string
 	// Rollback marks the layout that puts a secret back on its previous version
 	// after a failed rotation. It is not part of the request hash. It gets
 	// headroom above the hourly limit, never an exemption: the forward layout of
@@ -112,6 +123,9 @@ type Outcome struct {
 	// the same request id returns the first outcome with Created false, so a
 	// notification is sent once per approval.
 	Created bool
+	// PolicyRuleMissing describes the evaluation that created this request.
+	// Replays report its current approval state from the durable record.
+	PolicyRuleMissing bool
 }
 
 type frozenSecret struct {
@@ -130,7 +144,7 @@ func (r *Repo) Submit(ctx context.Context, in Request) (Outcome, error) {
 	}
 	if in.OrgID == uuid.Nil || in.SecretID == uuid.Nil || in.VersionID == uuid.Nil || in.RunnerID == uuid.Nil ||
 		in.Scope.ID == uuid.Nil || !reqid.Valid(in.RequestID) || in.Target.Validate() != nil || !in.Target.Kind.SupportsAction(runnerproto.ActionDeploy) || networkTarget(in.Target) ||
-		in.Actor.ID == "" || !knownActor(in.Actor) {
+		in.Actor.ID == "" || !knownDeploymentActor(in.Actor) {
 		return Outcome{}, ErrInvalidArgument
 	}
 	targetJSON, err := json.Marshal(in.Target)
@@ -138,7 +152,7 @@ func (r *Repo) Submit(ctx context.Context, in Request) (Outcome, error) {
 		return Outcome{}, ErrInvalidArgument
 	}
 	requestHash := bindHash("keep/deploy/request/v1", in.OrgID.String(), in.SecretID.String(), in.VersionID.String(), in.RunnerID.String(), in.Scope.String(), string(targetJSON), string(in.Actor.Type), in.Actor.ID, in.Actor.SponsorID, string(in.Actor.Via))
-	targetKey := bindHash("keep/deploy/target/v1", in.OrgID.String(), in.SecretID.String(), in.RunnerID.String(), string(targetJSON))
+	targetKey := placeKey(in.OrgID, in.SecretID, in.RunnerID, targetJSON)
 	tx, err := r.pool.Begin(ctx)
 	if err != nil {
 		return Outcome{}, ErrUnavailable
@@ -161,8 +175,11 @@ func (r *Repo) Submit(ctx context.Context, in Request) (Outcome, error) {
 		return prior, nil
 	}
 	host, err := r.trust(ctx, tx, in.OrgID, in.RunnerID)
+	if errors.Is(err, registry.ErrDeliveryUnavailable) || errors.Is(err, ErrNotFound) {
+		return Outcome{}, ErrRunnerUnavailable
+	}
 	if err != nil {
-		return Outcome{}, ErrNotFound
+		return Outcome{}, ErrUnavailable
 	}
 	host.ID = in.RunnerID.String() // never trust an ID supplied by a lookup adapter
 	secret, err := loadSecret(ctx, tx, in)
@@ -170,7 +187,7 @@ func (r *Repo) Submit(ctx context.Context, in Request) (Outcome, error) {
 		return Outcome{}, err
 	}
 	var policyJSON []byte
-	limit := 10
+	limit := defaultDeploysPerHour
 	err = tx.QueryRow(ctx, `SELECT rules,max_deploys_per_hour FROM deployment_policies WHERE org_id=$1`, in.OrgID).Scan(&policyJSON, &limit)
 	if errors.Is(err, pgx.ErrNoRows) {
 		policyJSON = []byte(`{"rules":[]}`)
@@ -185,20 +202,24 @@ func (r *Repo) Submit(ctx context.Context, in Request) (Outcome, error) {
 	}
 	var registered bool
 	if secret.class == "prod" {
-		err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM approval_requests WHERE org_id=$1 AND target_key=$2 AND status='approved')`, in.OrgID, targetKey[:]).Scan(&registered)
+		// An approved place admits the deployment by rule, under the
+		// organization lock; one decided before the place's carrier was
+		// retired does not count, so a deployment there waits for a new one.
+		registered, err = PlaceApproved(ctx, tx, Place{Org: in.OrgID, Secret: in.SecretID, Runner: in.RunnerID, Key: targetKey[:],
+			Kind: in.Target.Kind, Path: in.Target.Path, Field: in.Target.Field})
 		if err != nil {
 			return Outcome{}, ErrUnavailable
 		}
 	}
 	// loadSecret has already verified this exact ID/version against the org
 	// and authenticated scope. Rules cannot authorize another catalog secret.
-	decision, policyErr := Evaluate(p, host, in.SecretID, secret.class, in.Target, registered)
+	decision, ruleMatched, policyErr := evaluateDeploy(p, host, in.SecretID, secret.class, in.Target, registered)
 	status := NeedsApproval
 	if errors.Is(policyErr, ErrPolicyDenied) {
 		status = Denied
 	} else if policyErr != nil {
 		return Outcome{}, ErrUnavailable
-	} else if decision == Allow {
+	} else if decision == Allow && in.Actor.Via != "bb-plugin" {
 		status = Queued
 	}
 	// The only production material issuer in this release resolves builtin
@@ -217,21 +238,26 @@ func (r *Repo) Submit(ctx context.Context, in Request) (Outcome, error) {
 			status = RateLimited
 		}
 	}
-	return r.finish(ctx, tx, finishInput{in: commonRequest{OrgID: in.OrgID, Scope: in.Scope, SecretID: in.SecretID, VersionID: in.VersionID, RunnerID: in.RunnerID, RequestID: in.RequestID, Actor: in.Actor}, secret: secret, status: status, requestHash: requestHash, targetKey: targetKey, targetJSON: targetJSON,
+	out, err := r.finish(ctx, tx, finishInput{in: commonRequest{OrgID: in.OrgID, Scope: in.Scope, SecretID: in.SecretID, VersionID: in.VersionID, RunnerID: in.RunnerID, RequestID: in.RequestID, Actor: in.Actor, SessionRef: in.SessionRef}, secret: secret, status: status, requestHash: requestHash, targetKey: targetKey, targetJSON: targetJSON,
 		job: func(row uuid.UUID) (uuid.UUID, error) {
 			return insertJob(ctx, tx, in.OrgID, in.RunnerID, row, in.RequestID, in.SecretID, in.VersionID, secret, in.Target)
 		}})
+	if err == nil {
+		out.PolicyRuleMissing = status == NeedsApproval && !ruleMatched
+	}
+	return out, err
 }
 
 // commonRequest is what every durable request carries, whatever it runs.
 type commonRequest struct {
-	OrgID     uuid.UUID
-	Scope     tenancy.Scope
-	SecretID  uuid.UUID
-	VersionID uuid.UUID
-	RunnerID  uuid.UUID
-	RequestID string
-	Actor     audit.Actor
+	OrgID      uuid.UUID
+	Scope      tenancy.Scope
+	SecretID   uuid.UUID
+	VersionID  uuid.UUID
+	RunnerID   uuid.UUID
+	RequestID  string
+	Actor      audit.Actor
+	SessionRef string
 }
 
 type finishInput struct {
@@ -243,6 +269,7 @@ type finishInput struct {
 	targetJSON  []byte
 	execJSON    []byte // nil for a deployment
 	adoption    bool
+	consoleOnly bool
 	job         func(requestRow uuid.UUID) (uuid.UUID, error)
 }
 
@@ -267,9 +294,9 @@ func (r *Repo) finish(ctx context.Context, tx pgx.Tx, f finishInput) (Outcome, e
 		if err != nil {
 			return Outcome{}, ErrUnavailable
 		}
-		err = tx.QueryRow(ctx, `INSERT INTO approval_requests(id,org_id,deployment_request_id,binding_hash,target_key,requester_type,requester_id,requester_sponsor_id,requester_via,requested_at,expires_at)
-		 SELECT $1,$2,$3,$4,$5,$6,$7,$8,$9,t,t+$10::bigint*interval '1 second' FROM (SELECT clock_timestamp() AS t) c RETURNING expires_at`, out.ApprovalID, in.OrgID, id, requestHash[:], f.targetKey[:],
-			string(in.Actor.Type), in.Actor.ID, in.Actor.SponsorID, string(in.Actor.Via), int64(ApprovalTTL/time.Second)).Scan(&approvalExpires)
+		err = tx.QueryRow(ctx, `INSERT INTO approval_requests(id,org_id,deployment_request_id,binding_hash,target_key,requester_type,requester_id,requester_sponsor_id,requester_via,requested_at,expires_at,requester_session_ref)
+		 SELECT $1,$2,$3,$4,$5,$6,$7,$8,$9,t,t+$10::bigint*interval '1 second',$11 FROM (SELECT clock_timestamp() AS t) c RETURNING expires_at`, out.ApprovalID, in.OrgID, id, requestHash[:], f.targetKey[:],
+			string(in.Actor.Type), in.Actor.ID, in.Actor.SponsorID, string(in.Actor.Via), int64(ApprovalTTL/time.Second), in.SessionRef).Scan(&approvalExpires)
 		if err != nil {
 			return Outcome{}, ErrUnavailable
 		}
@@ -322,7 +349,7 @@ func (r *Repo) finish(ctx context.Context, tx pgx.Tx, f finishInput) (Outcome, e
 		}
 	}
 	var undo func(context.Context)
-	if out.ApprovalID != uuid.Nil && r.confirm != nil {
+	if out.ApprovalID != uuid.Nil && r.confirm != nil && !f.consoleOnly {
 		kind := "deploy"
 		if f.execJSON != nil {
 			kind = "exec"
@@ -332,7 +359,7 @@ func (r *Repo) finish(ctx context.Context, tx pgx.Tx, f finishInput) (Outcome, e
 		}
 		// Last before the commit: a card that cannot be made rolls everything back.
 		if undo, err = r.confirm.Confirm(ctx, tx, Confirmation{OrgID: in.OrgID, ApprovalID: out.ApprovalID, Kind: kind, SecretName: f.secret.name,
-			SecretClass: f.secret.class, RequestID: in.RequestID, BindingHash: requestHash, ExpiresAt: approvalExpires}); err != nil {
+			SecretClass: f.secret.class, RequestID: in.RequestID, RequesterVia: in.Actor.Via, BindingHash: requestHash, ExpiresAt: approvalExpires}); err != nil {
 			return Outcome{}, ErrUnavailable
 		}
 	}
@@ -348,6 +375,15 @@ func (r *Repo) finish(ctx context.Context, tx pgx.Tx, f finishInput) (Outcome, e
 		r.journal.LogCommitted(ctx, third)
 	}
 	return out, nil
+}
+
+// Deploy and scoped verify accept the BB profile. Exec and adoption retain
+// their existing channel registry.
+func knownDeploymentActor(a audit.Actor) bool {
+	if a.Via == audit.ViaBBPlugin {
+		a.Via = audit.ViaAPI
+	}
+	return knownActor(a)
 }
 
 func knownActor(a audit.Actor) bool {

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Evidence-only RED to GREEN of the keep-rotator connect on the merged !326 consumer.
+"""Evidence-only RED to GREEN of the keep-rotator connect against the updated consumer.
 
 Runs the rotator tests on a real PostgreSQL twice on the pipeline commit: once
 with only the Keep handshake code (internal/api/mesh.go, mesh_handshake.go,

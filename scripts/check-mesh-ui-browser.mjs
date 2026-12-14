@@ -138,6 +138,7 @@ async function main() {
       // 1. Sidebar entry opens the screen in the frame, signed in by the Mesh token alone.
       step = 'sidebar-signin';
       await viewport(1440, 900, false);
+      await cdp('Network.clearBrowserCookies');
       await navigate(`${mesh}/parent?sub=viewer`);
       assert(await top(`document.querySelector('#side [aria-current]').textContent === 'Keep'`), 'mesh ui browser: sidebar entry missing');
       await top(`document.getElementById('secrets-nav').click()`);
@@ -147,7 +148,7 @@ async function main() {
       assert(page.pw === 0 && !page.login, 'mesh ui browser: a second login was shown');
       assert(!page.url.includes('token='), 'mesh ui browser: token left in the frame URL');
       assert(input.names.every(n => page.text.includes(n)) && page.fp, 'mesh ui browser: closed fields missing from the list');
-      assert(!posts.includes('/mesh/ui/session'), 'mesh ui browser: URL token path used the session endpoint');
+      assert(posts.includes('/mesh/ui/session'), 'mesh ui browser: sign-in did not go through the session endpoint');
       assert(await inFrame(keepSecrets, `!!document.querySelector('.page-head a.btn[href="/mesh/ui/secrets/new"]')`), 'mesh ui browser: no Add secret above the list');
       await dump(keepSecrets);
 
@@ -188,6 +189,7 @@ async function main() {
       // 3. 393 px frame: no horizontal overflow, long name wraps.
       step = 'narrow';
       await viewport(393, 800, true);
+      await cdp('Network.clearBrowserCookies');
       await navigate(`${mesh}/parent?sub=viewer`);
       await top(`document.getElementById('secrets-nav').click()`);
       await waitFor(rowsShown, 'secret rows at 393');
@@ -212,6 +214,7 @@ async function main() {
         return { command: /keep input-link /.test(empty.innerText), inside: controls.every(Boolean) && d.scrollWidth <= d.clientWidth, width: d.clientWidth }; })()`;
 
       {
+        await cdp('Network.clearBrowserCookies');
         await viewport(393, 800, true);
         await navigate(`${mesh}/parent?sub=newcomer`);
         await top(`document.getElementById('secrets-nav').click()`);
@@ -242,6 +245,7 @@ async function main() {
       step = 'empty-long-narrow';
       const longName = 'a-very-long-secret-name-that-must-wrap-in-a-narrow-frame-without-overflow';
       await viewport(393, 800, true);
+      await cdp('Network.clearBrowserCookies');
       await navigate(`${mesh}/parent?sub=viewer`);
       await top(`document.getElementById('secrets-nav').click()`);
       await waitFor(rowsShown, 'secret rows before the long name');
@@ -258,6 +262,7 @@ async function main() {
       // 4. The URL token has lapsed: the screen signs in through mesh.context, once.
       step = 'context-signin';
       const before = posts.filter(p => p === '/mesh/ui/session').length;
+      await cdp('Network.clearBrowserCookies');
       await navigate(`${mesh}/parent?sub=viewer&expired=1`);
       await top(`document.getElementById('secrets-nav').click()`);
       await waitFor(rowsShown, 'rows after the mesh.context sign-in');
@@ -265,6 +270,7 @@ async function main() {
 
       // 5. Key level: an admin changes it, the parent gets mesh.toast.
       step = 'key-level-toast';
+      await cdp('Network.clearBrowserCookies');
       await navigate(`${mesh}/parent?sub=boss`);
       await top(`document.getElementById('secrets-nav').click()`);
       await waitFor(rowsShown, 'admin rows');
@@ -321,6 +327,7 @@ async function main() {
       // The empty list in the dark theme at 393: painted dark, guidance
       // and the add form stay visible inside the frame.
       await viewport(393, 800, true);
+      await cdp('Network.clearBrowserCookies');
       await navigate(`${mesh}/parent?sub=newcomer&theme=dark`);
       await top(`document.getElementById('secrets-nav').click()`);
       await waitFor(() => inFrame(keepSecrets, `/No secrets yet/.test(document.body.innerText) && !!document.querySelector('.empty form.add-form[action="/mesh/ui/secrets/new"]')`), 'the empty list in the dark theme');
@@ -351,6 +358,9 @@ async function main() {
         await cdp('Browser.grantPermissions', {origin: keep, permissions: ['clipboardReadWrite', 'clipboardSanitizedWrite']});
         await cdp('Browser.grantPermissions', {origin: mesh, permissions: ['clipboardReadWrite', 'clipboardSanitizedWrite']});
         await cdp('Emulation.setFocusEmulationEnabled', {enabled: true});
+        if (tag === '1440') {
+          await cdp('Network.clearBrowserCookies');
+        }
         await navigate(`${mesh}/parent?sub=adder`);
         await top(`document.getElementById('secrets-nav').click()`);
         const addForm = `!!document.querySelector('form[action="/mesh/ui/secrets/new"] input[name=name]')`;

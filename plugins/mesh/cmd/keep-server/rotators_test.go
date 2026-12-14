@@ -72,7 +72,7 @@ func setRotateEnv(t *testing.T, url, tok, bind string) {
 
 func TestRotators_OffWithoutSettings(t *testing.T) {
 	setRotateEnv(t, "", "", "")
-	src, err := newRotators(nil)
+	src, err := newRotators(nil, nil)
 	if err != nil || src != nil {
 		t.Fatalf("no settings must mean no source, got %v %v", src != nil, err)
 	}
@@ -86,7 +86,7 @@ func TestRotators_PartialSettingsRefuseTheStart(t *testing.T) {
 		{"http://127.0.0.1:1", tok, ""}, {"http://127.0.0.1:1", "", bind}, {"", tok, bind},
 	} {
 		setRotateEnv(t, c.url, c.tok, c.bind)
-		if _, err := newRotators(nil); err == nil {
+		if _, err := newRotators(nil, nil); err == nil {
 			t.Fatalf("a partial configuration must refuse the start: %+v", c)
 		}
 	}
@@ -101,16 +101,16 @@ func TestRotators_BadBindingsRefuseTheStart(t *testing.T) {
 		"uppercase agent id": {good: strings.ToUpper(other)},
 	} {
 		setRotateEnv(t, "http://127.0.0.1:1", tok, writeBindings(t, m))
-		if _, err := newRotators(nil); err == nil {
+		if _, err := newRotators(nil, nil); err == nil {
 			t.Fatalf("%s must refuse the start", name)
 		}
 	}
 	setRotateEnv(t, "https://mesh.example.test", tok, filepath.Join(t.TempDir(), "missing.json"))
-	if _, err := newRotators(nil); err == nil {
+	if _, err := newRotators(nil, nil); err == nil {
 		t.Fatal("a missing bindings file must refuse the start")
 	}
 	setRotateEnv(t, "http://mesh.example.test", tok, writeBindings(t, nil))
-	if _, err := newRotators(nil); err == nil {
+	if _, err := newRotators(nil, nil); err == nil {
 		t.Fatal("plain http to a non-loopback host must refuse the start")
 	}
 }
@@ -124,7 +124,7 @@ func TestRotators_BoundSecretGetsItsAgentUnboundGetsNone(t *testing.T) {
 	tok := writeToken(t, 0o600, rotToken)
 	bindFile := writeBindings(t, map[string]string{secretID.String(): agent})
 	setRotateEnv(t, srv.URL, tok, bindFile)
-	src, err := newRotators(nil)
+	src, err := newRotators(nil, nil)
 	if err != nil || src == nil {
 		t.Fatalf("source: %v", err)
 	}
@@ -161,7 +161,7 @@ func TestRotators_BindingsAreReadPerCall(t *testing.T) {
 	tok := writeToken(t, 0o600, rotToken)
 	bindFile := writeBindings(t, nil)
 	setRotateEnv(t, srv.URL, tok, bindFile)
-	src, err := newRotators(nil)
+	src, err := newRotators(nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -213,7 +213,7 @@ func TestRotators_RefusesSharedAgentLooseModesAndRelativePaths(t *testing.T) {
 	a, s1, s2 := uuid.NewString(), uuid.NewString(), uuid.NewString()
 	dup := writeBindings(t, map[string]string{s1: a, s2: a})
 	setRotateEnv(t, "http://127.0.0.1:1", tok, dup)
-	if _, err := newRotators(nil); err == nil {
+	if _, err := newRotators(nil, nil); err == nil {
 		t.Fatal("two secrets on one agent must refuse the start")
 	}
 	loose := writeBindings(t, map[string]string{s1: a})
@@ -221,20 +221,20 @@ func TestRotators_RefusesSharedAgentLooseModesAndRelativePaths(t *testing.T) {
 		t.Fatal(err)
 	}
 	setRotateEnv(t, "http://127.0.0.1:1", tok, loose)
-	if _, err := newRotators(nil); err == nil {
+	if _, err := newRotators(nil, nil); err == nil {
 		t.Fatal("a world-writable bindings file must refuse the start")
 	}
 	good := writeBindings(t, map[string]string{s1: a})
 	setRotateEnv(t, "http://127.0.0.1:1", writeToken(t, 0o644, rotToken), good)
-	if _, err := newRotators(nil); err == nil {
+	if _, err := newRotators(nil, nil); err == nil {
 		t.Fatal("a token file of mode 0644 must refuse the start")
 	}
 	setRotateEnv(t, "http://127.0.0.1:1", "rel.token", good)
-	if _, err := newRotators(nil); err == nil {
+	if _, err := newRotators(nil, nil); err == nil {
 		t.Fatal("a relative token path must refuse the start")
 	}
 	setRotateEnv(t, "http://127.0.0.1:1", tok, good)
-	if _, err := newRotators(nil); err != nil {
+	if _, err := newRotators(nil, nil); err != nil {
 		t.Fatalf("positive control: %v", err)
 	}
 }
@@ -261,6 +261,13 @@ func TestRotators_BindingsOverTheLimitAreRefusedBySizeAlone(t *testing.T) {
 	if _, err := readBindings(write("way-over.json", 2*maxBindingsFile)); err == nil {
 		t.Fatal("a file twice the limit must be refused")
 	}
+	sym := filepath.Join(dir, "sym.json")
+	if err := os.Symlink(write("real.json", 2), sym); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readBindings(sym); err == nil {
+		t.Fatal("symlinked bindings file must be refused")
+	}
 }
 
 // Existing files named by a relative path are refused: the working directory
@@ -276,15 +283,15 @@ func TestRotators_ExistingFilesByRelativePathAreRefused(t *testing.T) {
 	}
 	absTok, absBind := filepath.Join(dir, "rel.token"), filepath.Join(dir, "rel.json")
 	setRotateEnv(t, "http://127.0.0.1:1", absTok, absBind)
-	if _, err := newRotators(nil); err != nil {
+	if _, err := newRotators(nil, nil); err != nil {
 		t.Fatalf("positive control, the same files by absolute path: %v", err)
 	}
 	setRotateEnv(t, "http://127.0.0.1:1", "rel.token", absBind)
-	if _, err := newRotators(nil); err == nil {
+	if _, err := newRotators(nil, nil); err == nil {
 		t.Fatal("an existing token file by a relative path must refuse the start")
 	}
 	setRotateEnv(t, "http://127.0.0.1:1", absTok, "rel.json")
-	if _, err := newRotators(nil); err == nil {
+	if _, err := newRotators(nil, nil); err == nil {
 		t.Fatal("an existing bindings file by a relative path must refuse the start")
 	}
 }

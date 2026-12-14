@@ -179,14 +179,12 @@ func (u *meshUI) addPage(w http.ResponseWriter, r *http.Request) {
 // uiSession resolves the session of a screen request and sets the headers of
 // the screen; false: the answer is already written.
 func (u *meshUI) uiSession(w http.ResponseWriter, r *http.Request) (identity.Session, []string, bool) {
-	s, origins, ok, err := u.sessions(r)
-	if err != nil {
-		meshUIHeaders(w, nil)
-		u.unavailable(w, http.StatusServiceUnavailable, nil)
+	s, origins, ok, handled := u.sessionWithLimit(w, r)
+	if handled {
 		return s, nil, false
 	}
 	if !ok {
-		u.signedOut(w, r, "")
+		u.signedOut(w, r, false)
 		return s, nil, false
 	}
 	meshUIHeaders(w, origins)

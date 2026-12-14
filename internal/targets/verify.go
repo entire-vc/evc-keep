@@ -6,14 +6,11 @@ import (
 	"bytes"
 	"crypto/subtle"
 	"errors"
-	"fmt"
 	"path"
-	"path/filepath"
 	"strings"
 
 	"golang.org/x/sys/unix"
 
-	"github.com/entire-vc/evc-keep/internal/carriers/meshkey"
 	"github.com/entire-vc/evc-keep/pkg/fingerprint"
 	"github.com/entire-vc/evc-keep/pkg/secret"
 )
@@ -30,135 +27,12 @@ const (
 	formatEnv readFormat = "env"
 )
 
-// readSpec locates ONE field of a carrier file (unexported: the only way in
-// is VerifyCarrier). Only locator data: no value.
+// readSpec locates ONE field of a carrier file (unexported: used by Observe
+// and internal verification tests). Only locator data: no value.
 type readSpec struct {
 	Format readFormat
 	Path   string
 	Field  string
-}
-
-// VerifyCarrier verifies a carrier of the closed Mesh agent key manifest
-// (meshkey.Carrier.Member) that sits under one of roots, the absolute
-// directories the runner is configured to read carriers from. The manifest
-// fixes its file name, format and field shape; the roots fix where it may be,
-// so a caller cannot use it as a fingerprint oracle over an arbitrary readable
-// file. Both are enforced before any file is opened: an empty or unusable
-// roots list refuses everything, a path is descended from the root without
-// following any link, and an agent env file must sit directly in a root. Errors name
-// the carrier by kind and the caller's ordinal id and never echo a path,
-// directory, file name or field.
-func VerifyCarrier(roots []string, ordinal int, c meshkey.Carrier, want string, fpKey fingerprint.Key) (VerifyResult, error) {
-	res, err := verifyCarrier(roots, c, want, fpKey)
-	if err != nil {
-		return "", fmt.Errorf("%w [carrier %s #%d]", err, carrierKind(c), ordinal)
-	}
-	return res, nil
-}
-
-// carrierKind is the closed kind of a manifest member; the kind of anything
-// else is caller input and is not printed.
-func carrierKind(c meshkey.Carrier) string {
-	if c.Member() {
-		return string(c.Kind)
-	}
-	return "unknown"
-}
-
-func verifyCarrier(roots []string, c meshkey.Carrier, want string, fpKey fingerprint.Key) (VerifyResult, error) {
-	if !c.Member() {
-		return "", denied("carrier is not in the Mesh agent key manifest")
-	}
-	dirfd, base, absent, err := openUnderRoots(roots, c)
-	if err != nil {
-		return "", err
-	}
-	if absent {
-		return VerifyAbsent, nil
-	}
-	defer func() { _ = unix.Close(dirfd) }()
-	return verifyIn(dirfd, base, readSpec{Format: readFormat(c.Format), Path: c.Path, Field: c.Field}, want, fpKey)
-}
-
-// openUnderRoots finds the root c sits under and opens the carrier's
-// directory by descending from the root's real path one component at a time
-// with O_NOFOLLOW, so no link below the root is followed, checked or not, and
-// a swap between check and use cannot lead outside. The carrier file itself is
-// opened later, relative to the returned directory descriptor. absent is true
-// when a directory on the way or the file is not there; the caller closes dirfd.
-func openUnderRoots(roots []string, c meshkey.Carrier) (dirfd int, base string, absent bool, err error) {
-	usable := 0
-	for _, r := range roots {
-		if !path.IsAbs(r) || path.Clean(r) != r || r == "/" {
-			continue
-		}
-		usable++
-		if !strings.HasPrefix(c.Path, r+"/") {
-			continue
-		}
-		rel := strings.TrimPrefix(c.Path, r+"/")
-		if c.Kind == meshkey.AgentEnv && strings.Contains(rel, "/") {
-			continue // agent.env: <root>/<name>.env, no subdirectories
-		}
-		realRoot, rerr := filepath.EvalSymlinks(r)
-		if rerr != nil || realRoot == "/" {
-			continue
-		}
-		return descend(realRoot, rel)
-	}
-	if usable == 0 {
-		return -1, "", false, denied("no carrier root is configured")
-	}
-	return -1, "", false, denied("carrier is outside the configured roots")
-}
-
-const dirFlags = unix.O_RDONLY | unix.O_DIRECTORY | unix.O_NOFOLLOW | unix.O_CLOEXEC
-
-// cleanComponent reports whether one path component is a plain name, not
-// empty, "." or "..".
-func cleanComponent(comp string) bool {
-	return comp != "" && comp != "." && comp != ".."
-}
-
-func descend(realRoot, rel string) (int, string, bool, error) {
-	comps := strings.Split(rel, "/")
-	for _, comp := range comps {
-		if !cleanComponent(comp) {
-			return -1, "", false, denied("carrier path is not clean")
-		}
-	}
-	fd, oerr := unix.Open(realRoot, dirFlags, 0)
-	if oerr != nil {
-		return -1, "", false, writeFailed("cannot open the carrier root: %v", oerr)
-	}
-	for _, comp := range comps[:len(comps)-1] {
-		next, oerr := unix.Openat(fd, comp, dirFlags, 0)
-		_ = unix.Close(fd)
-		switch {
-		case oerr == nil:
-			fd = next
-		case errors.Is(oerr, unix.ENOENT):
-			return -1, "", true, nil
-		case errors.Is(oerr, unix.ELOOP), errors.Is(oerr, unix.ENOTDIR):
-			return -1, "", false, denied("carrier path crosses a symlink or a non-directory")
-		default:
-			return -1, "", false, writeFailed("cannot open the carrier directory: %v", oerr)
-		}
-	}
-	base := comps[len(comps)-1]
-	var st unix.Stat_t
-	if serr := unix.Fstatat(fd, base, &st, unix.AT_SYMLINK_NOFOLLOW); serr != nil {
-		_ = unix.Close(fd)
-		if errors.Is(serr, unix.ENOENT) {
-			return -1, "", true, nil
-		}
-		return -1, "", false, writeFailed("cannot stat the carrier: %v", serr)
-	}
-	if st.Mode&unix.S_IFMT == unix.S_IFLNK {
-		_ = unix.Close(fd)
-		return -1, "", false, denied("carrier is a symlink")
-	}
-	return fd, base, false, nil
 }
 
 // VerifyResult is the whole outcome of a verification: no value, no neighbour.
@@ -406,7 +280,15 @@ func envValue(raw []byte) ([]byte, error) {
 			}
 			out = append(out, chunk...)
 			i += j + 2
-		case '$', '`', '\\', '(', ')', ';', '&', '|', '<', '>':
+		case '\\':
+			if i+1 < len(raw) && raw[i+1] == '\'' {
+				out = append(out, '\'')
+				i += 2
+				continue
+			}
+			wipe(out)
+			return nil, writeFailed("carrier assignment needs shell expansion; refused")
+		case '$', '`', '(', ')', ';', '&', '|', '<', '>':
 			wipe(out)
 			return nil, writeFailed("carrier assignment needs shell expansion; refused")
 		case ' ', '\t':

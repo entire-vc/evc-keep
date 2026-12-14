@@ -22,7 +22,7 @@ func checkSelfRotateActor(ctx context.Context, cfg config.Config, opts Options, 
 		return nil
 	}
 	if opts.SelfRotate == nil {
-		// wireSelfRotate refuses this build with its own reason.
+		// sealSvcToken refuses this build with its own reason.
 		return nil
 	}
 	tokens, err := gateTokens(cfg.MeshGate, pool, vault)

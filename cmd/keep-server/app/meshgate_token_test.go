@@ -147,7 +147,7 @@ func TestMeshGateHandsThePluginTheVaultSourceOnlyForAWorkspace(t *testing.T) {
 		}}
 		buf := &syncBuf{}
 		ctx, cancel := context.WithCancel(context.Background())
-		gates, err := wireMeshGate(ctx, cfg, opts, pool, &fakeVault{}, deployment.NewRepo(pool, audit.NewJournal(pool)), nil, obs.New(buf))
+		gates, err := wireMeshGate(ctx, cfg, opts, pool, &fakeVault{}, deployment.NewRepo(pool, audit.NewJournal(pool)), nil, nil, obs.New(buf))
 		cancel()
 		if err != nil || gates == nil {
 			t.Fatalf("%s: wire = %v, %v", tc.name, gates, err)
@@ -161,6 +161,106 @@ func TestMeshGateHandsThePluginTheVaultSourceOnlyForAWorkspace(t *testing.T) {
 		}
 		if tc.workspace != "" && strings.Contains(logs, tc.workspace) {
 			t.Fatalf("%s: start log names the workspace", tc.name)
+		}
+	}
+}
+
+// KEEP_MESH_URL and the recorded Mesh address are compared byte for byte
+// after ASCII case folding, and a host with a non-ASCII byte is never the same
+// origin. net/http dials a Unicode host after IDNA mapping, where deviation
+// characters that fold to the same string under Unicode case folding name
+// different hosts (βόλος → xn--nxasmm1c, βόλοσ → xn--nxasmq6b; straße →
+// xn--strae-oqa, straẞe → strasse), and the Kelvin sign K folds to k. Such a
+// pair must not hand out the token: the vault is not even asked. ASCII hosts in
+// a different case and punycode (xn--) hosts still match. A scoped IPv6 host
+// (fe80::1%en0) never matches: the zone is an interface name.
+func TestGateTokenOriginIsASCIIOnly(t *testing.T) {
+	c := canary.New()
+	org, ws := uuid.New(), uuid.New()
+	cases := []struct {
+		name, meshURL, installed string
+		same                     bool
+	}{
+		{"final sigma", "https://βόλος.test", "https://βόλοσ.test", false},
+		{"final sigma swapped", "https://βόλοσ.test", "https://βόλος.test", false},
+		{"sharp s", "https://straße.test", "https://straẞe.test", false},
+		{"sharp s swapped", "https://straẞe.test", "https://straße.test", false},
+		{"kelvin sign", "https://Keep.test", "https://keep.test", false},
+		{"kelvin sign swapped", "https://keep.test", "https://Keep.test", false},
+		{"percent-encoded sharp s", "https://stra%C3%9Fe.test", "https://straẞe.test", false},
+		{"identical unicode host", "https://straße.test", "https://straße.test", false},
+		// An IPv6 zone names an interface, and interface names can be
+		// case-sensitive: an ASCII fold would equate en0 and EN0.
+		{"ipv6 zone in another case", "https://[fe80::1%25EN0]:8443", "https://[fe80::1%25en0]:8443", false},
+		{"ipv6 zone swapped", "https://[fe80::1%25en0]:8443", "https://[fe80::1%25EN0]:8443", false},
+		{"identical ipv6 zone", "https://[fe80::1%25en0]", "https://[fe80::1%25en0]", false},
+		{"percent in host name", "https://mesh%25.example", "https://mesh%25.example", false},
+		{"empty host", "https:///mesh", "https:///mesh", false},
+		{"ascii in another case", "https://Mesh.Example", "https://mesh.example", true},
+		{"ascii host in another case, upper-case scheme", "HTTPS://mesh.example", "https://MESH.example", true},
+		{"punycode host", "https://XN--strae-oqa.test", "https://xn--strae-oqa.test", true},
+		{"ipv6 without zone in another case", "https://[FE80::1]:8443", "https://[fe80::1]:8443", true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			v := &fakeVault{org: org.String(), ws: ws.String(), tok: c.Value(0)}
+			src := vaultGateToken{installs: fakeOwners{org: org, ok: true, url: tc.installed}, vault: v, workspace: ws, meshURL: tc.meshURL}
+			tok, err := src.Token(context.Background())
+			if tc.same {
+				if err != nil || tok != c.Value(0) {
+					t.Fatalf("same origin refused: err=%v, token is the sealed one: %v", err, tok == c.Value(0))
+				}
+				if v.reads != 1 {
+					t.Fatalf("vault read %d times for one call", v.reads)
+				}
+				return
+			}
+			if tok != "" || !errors.Is(err, ErrGateToken) {
+				t.Fatalf("token handed out across origins: returned=%v, err=%v", tok != "", err)
+			}
+			if c.In(err.Error()) {
+				t.Fatalf("the error names a value: %v", err)
+			}
+			if v.reads != 0 {
+				t.Fatalf("the vault was asked %d times for another origin", v.reads)
+			}
+		})
+	}
+}
+
+// plainASCII stops at the first byte outside ASCII, wherever it is.
+func TestPlainASCIIBoundary(t *testing.T) {
+	for s, want := range map[string]bool{
+		"":                 true,
+		"mesh.example:443": true,
+		"\x7f":             true,
+		"\x80":             false,
+		"mesh\x80":         false,
+		"\xffmesh":         false,
+	} {
+		if got := plainASCII(s); got != want {
+			t.Fatalf("plainASCII(%q) = %v, want %v", s, got, want)
+		}
+	}
+}
+
+// asciiEqualFold folds exactly A-Z: the neighbours of both ends stay apart,
+// and strings of different length never match, even when one is a prefix.
+func TestASCIIEqualFold(t *testing.T) {
+	for _, tc := range []struct {
+		a, b string
+		want bool
+	}{
+		{"AZ", "az", true},
+		{"mesh.example:443", "MESH.EXAMPLE:443", true},
+		{"@", "`", false},
+		{"[", "{", false},
+		{"mesh.example", "mesh.example:8443", false},
+		{"mesh.example:8443", "mesh.example", false},
+		{"Keep", "keep", false},
+	} {
+		if got := asciiEqualFold(tc.a, tc.b); got != tc.want {
+			t.Fatalf("asciiEqualFold(%q, %q) = %v, want %v", tc.a, tc.b, got, tc.want)
 		}
 	}
 }

@@ -19,8 +19,9 @@ import (
 const maxTokenFile = 4096
 
 // errToken carries no text of the file or the path: the plugin forwards none
-// of it anyway, and a caller must not be able to print it by accident.
-var errToken = errors.New("mesh gate token unavailable")
+// of it anyway, and a caller must not be able to print it by accident. The
+// gate and the agent-key rotators share it.
+var errToken = errors.New("mesh token unavailable")
 
 // newCards builds the Mesh side of the confirmation gate from the checked
 // configuration. The token is not read here: it is asked for on every call,

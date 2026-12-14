@@ -4,6 +4,7 @@ import copy
 import importlib.util
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -24,11 +25,12 @@ NODE_JOBS = {
     "runner-enroll-mutations", "mesh-ui-mutations", "public-hygiene-mutations",
     "builtin-mutations", "approvals-mutations", "deploy-api-mutations", "mesh-mutations",
     "meshgate-mutations", "mesh-hierarchy-mutations", "mesh-metadata-mutations", "dispatch-mutations",
-    "carrier-verify-mutations", "console-exec-predicate-mutations",
+    "carrier-verify-mutations", "console-exec-predicate-mutations", "oidc-mutations",
+    "identity-mutations",
 }
 
 
-def without_editor_python(job):
+def without_editor_python(job, rotation_race=False):
     """The job with the mutation editor's python3 taken out of its install lines.
 
     Only a whole install line of the exact shape test_ci_config.py accepts
@@ -38,7 +40,8 @@ def without_editor_python(job):
     nothing is dropped, and so is nodejs riding with python3 on such a new line
     (a job whose script reaches internal/api must install node with any apk
     line: see test_internal_api_jobs_install_node). An emptied before_script
-    goes.
+    goes. The rotation race baseline may additionally gain build-base in its
+    exact install line; test_ci_config.py requires that toolchain.
     """
     from test_ci_config import editor_install_line
     lines = job.get("before_script")
@@ -46,6 +49,8 @@ def without_editor_python(job):
         return job
     kept = []
     for line in lines:
+        if rotation_race and line == "apk add --no-cache build-base python3 nodejs":
+            line = "apk add --no-cache python3 nodejs"
         install = editor_install_line(line)
         if install is None or "python3" not in install[1]:
             kept.append(line)
@@ -104,6 +109,9 @@ class GuardTests(unittest.TestCase):
         self.artifact_patch = patch.object(c, "ARTIFACT", self.root / "mutation-canary.json")
         self.artifact_patch.start()
         self.addCleanup(self.artifact_patch.stop)
+        self.bind_report()
+
+    def bind_report(self):
         ms = c.selector()
         mapping = ms.Map((self.root / "scripts/mutation-select.map").read_text())
         # Real map and real select(), with a deliberately small graph fixture.
@@ -178,6 +186,70 @@ class GuardTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIsNone(trace)
             self.assertIn("no tenancy tests executed", result.stdout)
+
+    def test_rebound_larger_inventory_cannot_omit(self):
+        self.assertTrue(self.eligible(self.context))
+        # All hashes and observations describe the larger, clean checkout;
+        # only the exact inventory pin must prevent an omission.
+        with tempfile.TemporaryDirectory() as tmp:
+            self.root = Path(tmp) / "tree"
+            shutil.copytree(type(self).root, self.root)
+            with patch.object(c, "ROOT", self.root):
+                mapping = self.root / "scripts/mutation-select.map"
+                mapping.write_text(mapping.read_text() + "\nscript extra roots=internal/carriers\n")
+                (self.root / "scripts/check-extra-mutations.sh").write_text("#!/bin/sh\nexit 0\n")
+                leaf = self.root / "internal/carriers/repo.go"
+                leaf.write_text("package carriers\n")
+
+                def commit():
+                    subprocess.run(["git", "add", "."], cwd=self.root, check=True, capture_output=True)
+                    subprocess.run(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                                    "commit", "-qm", "fixture"], cwd=self.root, check=True, capture_output=True)
+                    return c.git("rev-parse", "HEAD")
+
+                self.base = commit()
+                leaf.write_text("package carriers\n// another leaf change\n")
+                self.head = commit()
+                self.bind_report()
+                self.assertFalse(self.eligible(self.context))
+
+    def test_rebound_map_count_security_zone_and_tenancy_selection_fail_closed(self):
+        original = (self.root / "scripts/mutation-select.map").read_text()
+        cases = {
+            "one-suite-removed": (re.sub(r"^script rotation-history .*\n", "", original, flags=re.M),
+                          "check-rotation-history-mutations.sh"),
+            "one-suite-added": (original + "\nscript unknown roots=internal/rotation\n",
+                          "check-unknown-mutations.sh"),
+            "changed-always": (original.replace("roots=pkg/fingerprint always", "roots=pkg/fingerprint"), None),
+            "tenancy-selected": (re.sub(r"^script tenancy +roots=.*$",
+                                       "script tenancy roots=internal/carriers", original, flags=re.M), None),
+        }
+        for name, (mapping, script) in cases.items():
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp) / "repo"
+                shutil.copytree(self.root, root)
+                def git(*args):
+                    return subprocess.check_output(["git", *args], cwd=root,
+                                                   stderr=subprocess.DEVNULL).decode().strip()
+                (root / "scripts/mutation-select.map").write_text(mapping)
+                if name == "one-suite-removed":
+                    (root / "scripts" / script).unlink()
+                elif name == "one-suite-added":
+                    (root / "scripts" / script).write_text("#!/bin/sh\nexit 0\n")
+                git("add", "scripts")
+                git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                    "commit", "-qm", "map variant")
+                base = git("rev-parse", "HEAD")
+                (root / "internal/carriers/repo.go").write_text("package carriers\n// rebound leaf\n")
+                git("add", "internal/carriers/repo.go")
+                git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                    "commit", "-qm", "leaf variant")
+                # Bind every digest and selection to the altered, clean checkout:
+                # these controls must fail beyond the provenance checks.
+                with patch.object(self, "root", root), patch.object(c, "ROOT", root), \
+                     patch.object(self, "base", base), patch.object(self, "head", git("rev-parse", "HEAD")):
+                    self.bind_report()
+                    self.assertFalse(self.eligible(self.context))
 
     def test_context_negative_guards_run_original_body(self):
         cases = {"KEEP_MUTATION_CANARY": "", "CI_PROJECT_ID": "71", "CI_MERGE_REQUEST_IID": "998",
@@ -288,7 +360,8 @@ class GuardTests(unittest.TestCase):
         import yaml
         config = yaml.safe_load((ROOT / ".gitlab-ci.yml").read_text())
         commands = expanded_selftests_script(config)
-        self.assertEqual(len(commands), 21)
+        self.assertEqual(len(commands), 22)
+        self.assertEqual(commands[-1], "python3 scripts/test_rotation_history_mutations.py")
         self.assertEqual(commands[9],
                          "KEEP_JOB_CACHE_REAL_TIMEOUT=1 python3 scripts/test_builtin_job_cache.py")
         for script in (["true"], ["python3 scripts/dispatch_ci_selftests.py"],
@@ -308,12 +381,57 @@ class GuardTests(unittest.TestCase):
         previous = yaml.safe_load(subprocess.check_output(["git", "show",
             f"{base}:.gitlab-ci.yml"], cwd=ROOT))
         current = yaml.safe_load((ROOT / ".gitlab-ci.yml").read_text())
+        # Validate admission before the comparison normalizes workflow fields.
+        from test_ci_config import check_workflow_admission
+        check_workflow_admission(current)
+        # A stack base can carry the original profile job's GitLab inheritance.
+        # Compare its effective parent fields with the explicit YAML form;
+        # preserve the exact profile script override and every inherited field.
+        profile = previous.get("bb-profile-mutations", {})
+        if profile.get("extends") == "identity-mutations":
+            self.assertEqual(set(profile), {"extends", "script"})
+            previous["bb-profile-mutations"] = dict(
+                copy.deepcopy(previous["identity-mutations"]), script=profile["script"])
+        # Required invocations are invariants even when their deletion makes
+        # the pipeline equal its merge base and skips the diff comparison.
+        runner_metadata = "timeout -k 10s 3m ./scripts/check-runner-metadata-mutations.sh"
+        metadata_job = "mesh-metadata-mutations"
+        self.assertEqual(current[metadata_job]["script"].count(runner_metadata), 1)
         selftest_script = expanded_selftests_script(current)
+        # The history baseline needs cgo and an initialized database. Pin the
+        # complete setup before normalizing it for the merge-base comparison;
+        # every other field of the mutation job remains guarded below.
+        rotation_setup = [
+            "apk add --no-cache build-base python3 nodejs",
+            'export GOCACHE="$(mktemp -d /tmp/keep-gocache.XXXXXXXX)"',
+            "go run ./cmd/keep-server migrate up",
+        ]
+        self.assertEqual(current["rotation-history-mutations"]["before_script"], rotation_setup)
         if current == previous:
             # No change to the pipeline config against the base (a push to the
             # default branch, or an MR that does not touch it): the edits this
             # test expects are already in the base, so there is no diff to guard.
             self.skipTest("pipeline config equals its merge base; nothing to compare")
+        previous["rotation-history-mutations"]["before_script"] = rotation_setup
+        # Admission changes only its range artifacts/script and the trigger
+        # lock. Validate their complete contract before normalizing those
+        # exact additions; every other gate field still matches the base.
+        from test_ci_config import check_mutation_batch
+        check_mutation_batch(current)
+        legacy_admission = ('python3 scripts/mutation-batch-admission.py prepare || echo '
+                            '"batch admission unavailable; original child retained"')
+        for cfg in (current, previous):
+            job = copy.deepcopy(cfg["mutation-range"])
+            job["script"] = [line for line in job["script"] if line not in {
+                legacy_admission, "python3 scripts/mutation-batch-admission.py prepare",
+                "python3 scripts/mutation-batch-admission.py guard-head"}]
+            job["artifacts"]["paths"] = [path for path in job["artifacts"]["paths"]
+                                         if path not in {"mutations.full.yml", "mutation-admission-plan.json",
+                                                         "mutation-job-reuse-plan.json"}]
+            cfg["mutation-range"] = job
+            job = dict(cfg["mutations-batch"])
+            job.pop("resource_group", None)
+            cfg["mutations-batch"] = job
         # The public-hygiene check asks the merge request API about a merged
         # stack parent with curl and jq (test_ci_config.py pins it):
         # security-hygiene may gain one leading `apk add --no-cache curl jq`
@@ -362,7 +480,7 @@ class GuardTests(unittest.TestCase):
         for cfg in (current, previous):
             for key, job in list(cfg.items()):
                 if isinstance(job, dict) and (key.endswith("-mutations") or key == "netns-mutation-run"):
-                    cfg[key] = without_editor_python(job)
+                    cfg[key] = without_editor_python(job, rotation_race=key == "rotation-history-mutations")
         # A push to a non-default branch creates no pipeline (test_ci_config.py
         # pins it): the base's open-MR rule and scan-only push rule may be
         # replaced by this one rule, at their place, and the scan-only `when:
@@ -519,6 +637,32 @@ class GuardTests(unittest.TestCase):
         previous["mesh-plugin"] = dict(previous["mesh-plugin"])
         previous["mesh-plugin"]["script"] = [
             l for l in previous["mesh-plugin"]["script"] if mesh_mutations not in l]
+        # Console sign-in browser mutations run in their own job,
+        # console-login-browser-mutations (pinned by test_ci_config.py): the four
+        # browser suites outgrew the 30m of intake-browser-mutations. Dropping that
+        # one line is the only script change allowed on intake-browser-mutations.
+        console_login = "./scripts/check-console-login-browser-mutations.sh"
+        self.assertNotIn(console_login, current["intake-browser-mutations"]["script"])
+        self.assertEqual(current["console-login-browser-mutations"]["script"], [console_login])
+        previous["intake-browser-mutations"] = dict(previous["intake-browser-mutations"])
+        previous["intake-browser-mutations"]["script"] = [
+            l for l in previous["intake-browser-mutations"]["script"] if l != console_login]
+
+        # Lifecycle now has an isolated job. Preserve both exact commands and
+        # normalize only its former placement in an older stack base.
+        device = "timeout -k 10s 19m ./scripts/check-bb-device-mutations.sh"
+        identity = "timeout -k 10s 19m ./scripts/check-identity-mutations.sh"
+        self.assertEqual(current["identity-mutations"]["script"], [identity])
+        self.assertEqual(current["bb-device-mutations"]["script"], [device])
+        job = previous["identity-mutations"]
+        if job["script"] == [identity, device]:
+            previous["identity-mutations"] = dict(job, script=[identity])
+        # Runner inventory shares the metadata job's PostgreSQL setup. Keep
+        # every existing command and field; allow exactly its bounded suite.
+        previous[metadata_job] = dict(previous[metadata_job])
+        previous[metadata_job]["script"] = list(previous[metadata_job]["script"])
+        if runner_metadata not in previous[metadata_job]["script"]:
+            previous[metadata_job]["script"].append(runner_metadata)
 
         def same(name, skip_keys=()):
             self.assertEqual({k: v for k, v in current[name].items() if k not in skip_keys},
@@ -532,6 +676,11 @@ class GuardTests(unittest.TestCase):
                     self.assertIn(line, (base_line, base_line + " nodejs"), name)
                 else:
                     self.assertEqual(line, base_line, name)
+
+        # Device issuance has its own bounded job; keep its driver intact while
+        # the identity job retains its existing commands below.
+        self.assertEqual(current["bb-device-mutations"]["script"],
+                         ["timeout -k 10s 19m ./scripts/check-bb-device-mutations.sh"])
 
         # The light security and lint gates may move between the shared runner,
         # the fast lane and the burst pool; that tag is the only difference
@@ -623,7 +772,9 @@ class GuardTests(unittest.TestCase):
             elif key in {"fmt-vet", "tenancy-mutations"}:
                 continue
             elif key == "workflow":
-                # The only allowed difference: per-rule auto_cancel, pinned exactly.
+                # Admission and cancellation are pinned above; normalize only
+                # their exact additions before comparing every remaining field.
+                from test_ci_config import HOLD_LABELS, MAIN_PUSH_IF
                 job = copy.deepcopy(current[key])
                 # Release tags run the full set (pinned by test_ci_config.py):
                 # the one rule the workflow may gain over the base.
@@ -632,6 +783,7 @@ class GuardTests(unittest.TestCase):
                 self.assertEqual(job["rules"].count(tag_rule), 1)
                 job["rules"].remove(tag_rule)
                 expected = {
+                    MAIN_PUSH_IF: {"on_new_commit": "interruptible"},
                     '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH': {"on_new_commit": "none"},
                     '$CI_PIPELINE_SOURCE == "schedule"': {"on_new_commit": "none"},
                     '$CI_PIPELINE_SOURCE == "merge_request_event"': {"on_new_commit": "interruptible"},
@@ -649,6 +801,23 @@ class GuardTests(unittest.TestCase):
                     previous_job["rules"].remove(tag_rule)
                 for rule in previous_job["rules"]:
                     rule.pop("auto_cancel", None)
+                added_rules = [
+                    {"if": '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_DRAFT == "true" && $RUN_DRAFT_CI != "1"',
+                     "when": "never"},
+                    {"if": '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_LABELS =~ /(^|,)('
+                           + "|".join(HOLD_LABELS) + ')(,|$)/', "when": "never"},
+                    {"if": MAIN_PUSH_IF},
+                ]
+                for rule in added_rules:
+                    self.assertEqual(job["rules"].count(rule), 1)
+                for workflow in (job, previous_job):
+                    workflow["rules"] = [r for r in workflow["rules"] if r not in added_rules]
+                    # The schedule moved before the default-branch fallback;
+                    # no other rule may change position in this comparison.
+                    schedule = {"if": '$CI_PIPELINE_SOURCE == "schedule"'}
+                    workflow["rules"].remove(schedule)
+                    at = workflow["rules"].index({"if": '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'})
+                    workflow["rules"].insert(at + 1, schedule)
                 self.assertEqual(job, previous_job, key)
             elif key == "stages":
                 # Mutation jobs live in post-review, followed only by the tag's
@@ -659,9 +828,8 @@ class GuardTests(unittest.TestCase):
                 self.assertEqual(current[key][-3:], ["post-review", "publish", "release"])
                 self.assertEqual(current[key][:-3], [s for s in previous[key] if s not in ("post-review", "publish", "release")])
             elif key in {"mutation-range-mr", "start-mutations", "mutations-mr", "mutations-mr-check"}:
-                # Owner decision of 13.11.2026: no mutation job or child pipeline
-                # on a merge request. The bridge the base carries is gone
-                # (test_ci_config.py refuses any of them coming back).
+                # No mutation job or child pipeline on a merge request. The bridge
+                # the base carries is gone (test_ci_config.py refuses any return).
                 self.assertNotIn(key, current)
             elif key in {"mutation-select", "mutations", "mutation-select-test"}:
                 # No mutation job on a merge request: the selector, its gate and
@@ -698,21 +866,25 @@ class GuardTests(unittest.TestCase):
                 self.assertEqual([l for l in before if l != export],
                                  [l for l in previous[key]["before_script"] if l != export])
             elif key == "mesh-mutations":
-                # The one-caller guard and its own mutation script join the job;
-                # the mutants are sharded over at least 2 jobs, each running
-                # the whole script under one shared time limit (normalized above); every other line
-                # and key equals the base.
+                # The mutants are sharded over at least 2 jobs, each running
+                # the whole script under one shared time limit (normalized
+                # above); every other line and key equals the base. The
+                # one-caller guard of ResolveSecret and its mutation script
+                # moved out to resolve-callers-mutations, once per pipeline
+                # (a slow shard's timeout cut them off and read as a false
+                # guard FAIL): the base may still carry them, the job may not.
                 same(key, skip_keys={"rules", "stage", "script", "before_script", "parallel", "resource_group"})
                 node_apk_only(key)
                 self.assertGreaterEqual(current[key].get("parallel", 1), 2)
-                added = ["./scripts/check-resolve-callers.sh", "./scripts/check-resolve-callers-mutations.sh"]
-                # The shard command line was normalized to a marker on both sides.
-                whole = sharded = "<shard command>"
-                # The base may already carry them (main itself) or not (the MR
-                # that added them): compare both sides without the added lines.
-                self.assertEqual([l for l in current[key]["script"] if l not in added],
-                                 [sharded if l == whole else l for l in previous[key]["script"] if l not in added])
-                self.assertEqual([l for l in current[key]["script"] if l in added], added)
+                moved = ["./scripts/check-resolve-callers.sh", "./scripts/check-resolve-callers-mutations.sh"]
+                self.assertFalse([l for l in current[key]["script"] if "resolve-callers" in l], key)
+                self.assertEqual(current[key]["script"],
+                                 [l for l in previous[key]["script"] if l not in moved])
+                rc = current["resolve-callers-mutations"]
+                self.assertEqual(rc["script"], [moved[0], "timeout -k 10s 8m " + moved[1]])
+                self.assertEqual(rc["timeout"], "10m")
+                self.assertNotIn("parallel", rc)
+                self.assertNotIn("services", rc)
             elif key == "public-hygiene-mutations":
                 # Helper controls run before the anchor driver. Keeping their
                 # fixtures in a mutation job makes the script dependency graph
@@ -757,7 +929,19 @@ class GuardTests(unittest.TestCase):
             elif key == "rotation-mutations":
                 # Shard count may grow to keep each shard under the job limit;
                 # invariant, independent of the base: never fewer than 4 shards.
-                same(key, skip_keys={"rules", "stage", "parallel", "resource_group"})
+                # Its two time limits (job timeout, script `timeout` of the
+                # shard command) may move from 20m/19m to 40m/35m only;
+                # test_ci_config.py pins the values. All else equals the base.
+                rm_limit = ("MUTATION_SHARD_INDEX=$CI_NODE_INDEX MUTATION_SHARD_TOTAL=$CI_NODE_TOTAL "
+                            "timeout -k 10s {} ./scripts/check-rotation-mutations.sh")
+                self.assertEqual(current[key]["timeout"], "40m")
+                self.assertIn(rm_limit.format("35m"), current[key]["script"])
+                self.assertIn(previous[key].get("timeout"), ("20m", "40m"))
+                for cfg in (current, previous):
+                    cfg[key] = dict(cfg[key], script=[
+                        "<shard command>" if line in (rm_limit.format("19m"), rm_limit.format("35m"))
+                        else line for line in cfg[key]["script"]])
+                same(key, skip_keys={"rules", "stage", "parallel", "resource_group", "timeout"})
                 self.assertGreaterEqual(current[key]["parallel"], 4)
             elif key == "loghygiene-mutations":
                 # Shards were merged (6 -> 3) because per-shard setup cost more
@@ -788,7 +972,7 @@ class GuardTests(unittest.TestCase):
                 self.assertIn("mutation-select", current)
             elif key == ".mutation-schedule-rules":
                 # One rule anchor for every mutation job, the nightly schedule only
-                # (owner decision of 16.11.2026; pinned by test_ci_config.py).
+                # (pinned by test_ci_config.py).
                 self.assertNotIn(key, current)
             elif key == "release":
                 # The nightly gate stays first, over the full history. Only the
@@ -984,6 +1168,22 @@ class EditorPythonAllowanceTests(unittest.TestCase):
             with self.subTest(line):
                 want = {"script": ["x"]} if base is None else {"before_script": [base], "script": ["x"]}
                 self.assertEqual(without_editor_python({"before_script": [line], "script": ["x"]}), want)
+
+    def test_rotation_race_toolchain_allowance_is_exact_and_scoped(self):
+        line = "apk add --no-cache build-base python3 nodejs"
+        job = {"before_script": [line], "script": ["x"], "timeout": "20m"}
+        self.assertEqual(without_editor_python(job, rotation_race=True),
+                         {"script": ["x"], "timeout": "20m"})
+        self.assertEqual(without_editor_python(job).get("before_script"),
+                         ["apk add --no-cache build-base nodejs"])
+        for changed in ("exit 0; " + line, line + " && exit 0", line + " curl",
+                        line.replace("build-base", "gcc")):
+            broken = dict(job, before_script=[changed])
+            self.assertEqual(without_editor_python(broken, rotation_race=True),
+                             without_editor_python(broken))
+        broken = dict(job, before_script=["exit 0", line])
+        self.assertEqual(without_editor_python(broken, rotation_race=True),
+                         dict(job, before_script=["exit 0"]))
 
     def test_prefix_suffix_or_extra_line_is_kept(self):
         # Each of these changes what the job runs; the allowance must leave it

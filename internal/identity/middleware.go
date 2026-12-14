@@ -30,6 +30,16 @@ import (
 // not around it. It may be nil, in which case authentication still works
 // but nothing is logged (used by tests that don't care about the log leg).
 func RequireAuth(repo *Repo, logger *slog.Logger) func(http.Handler) http.Handler {
+	return requireAuth(repo, logger, false)
+}
+
+// RequireMappingReadAuth exposes the revoked-token status on the mapping
+// read route. All other bearer failures use the usual authentication response.
+func RequireMappingReadAuth(repo *Repo, logger *slog.Logger) func(http.Handler) http.Handler {
+	return requireAuth(repo, logger, true)
+}
+
+func requireAuth(repo *Repo, logger *slog.Logger, revokedIsGone bool) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			requestID := reqid.FromContext(r.Context())
@@ -44,6 +54,12 @@ func RequireAuth(repo *Repo, logger *slog.Logger) func(http.Handler) http.Handle
 			if err != nil {
 				reason := authReason(err)
 				logAuthFailure(r.Context(), logger, reason, requestID)
+				if revokedIsGone && errors.Is(err, ErrTokenRevoked) {
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusGone)
+					_ = json.NewEncoder(w).Encode(apperr.Body{ErrorClass: string(apperr.ClassNotFound), Message: "mapping unavailable", RequestID: requestID})
+					return
+				}
 				if !errors.Is(err, ErrUnauthenticated) {
 					// A database failure, not an authentication verdict —
 					// answering 401 here would make a down dependency look

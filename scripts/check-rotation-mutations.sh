@@ -490,7 +490,13 @@ mutate rollback-not-marked-as-rollback internal/rotation/engine.go \
 mutate rollback-read-not-marked-as-rollback internal/rotation/engine.go \
  'vctx := withRollback(ctx)' 'vctx := ctx' 'TestRollbackPutsCarriersBackThenEndsTheNewKey'
 mutate rollback-reads-a-carrier-not-put-back internal/rotation/engine.go \
- 'if s.Deploy == "ok" && putBack[s.CarrierID] {' 'if s.Deploy == "ok" {' 'TestRollbackUnconfirmedLeavesTheNewKey/deploy_refused'
+ 'if (s.Deploy == "ok" && putBack[s.CarrierID]) || s.Deploy == "failed" {' 'if s.Deploy == "ok" || s.Deploy == "failed" {' 'TestRollbackUnconfirmedLeavesTheNewKey/deploy_refused'
+mutate rollback-failed-carrier-not-required internal/rotation/engine.go \
+ 'case "ok", "failed":' 'case "ok":' 'TestRollbackChecksFailedDeployCarrierBeforeEndingNewKey'
+mutate rollback-failed-carrier-not-verified internal/rotation/engine.go \
+ 'if (s.Deploy == "ok" && putBack[s.CarrierID]) || s.Deploy == "failed" {' 'if s.Deploy == "ok" && putBack[s.CarrierID] {' 'TestRollbackChecksFailedDeployCarrierBeforeEndingNewKey/rollback_restores_old_key'
+mutate rollback-failed-deploy-err-not-verified internal/rotation/engine.go \
+ 'if (s.Deploy == "ok" && putBack[s.CarrierID]) || s.Deploy == "failed" {' 'if (s.Deploy == "ok" || s.Deploy == "failed") && putBack[s.CarrierID] {' 'TestRollbackChecksFailedDeployCarrierBeforeEndingNewKey/broken_consumer_rollback_deploy_err_confirmed_by_verify'
 mutate rollback-incident-not-recorded internal/rotation/engine.go \
  'if err := e.store.markIncident(ctx, run.ID); err != nil {' 'if err := error(nil); err != nil {' 'TestRollbackUnconfirmedLeavesTheNewKey'
 mutate rollback-incident-class-lost internal/rotation/engine.go \
@@ -524,7 +530,7 @@ mutate rollback-disables-the-old-version internal/rotation/provider.go \
 mutate rollback-ends-the-original-key internal/rotation/provider.go \
  'if err := v.d.Provider.Revoke(ctx, rec.keyID); err != nil {' 'if err := v.d.Provider.Revoke(ctx, rec.orig); err != nil {' 'TestProviderFailedRunEndsOnlyTheNewKey'
 mutate rollback-pending-carrier-not-put-back internal/rotation/engine.go \
- 'case "failed", "pending":' 'case "failed":' 'TestRollbackPutsCarriersBackThenEndsTheNewKey'
+ 'case "pending":' 'case "__never__":' 'TestRollbackPutsCarriersBackThenEndsTheNewKey'
 mutate rollback-unread-carriers-stop-the-read internal/rotation/engine.go \
  'return true // the others are read all the same' 'return false // the others are read all the same' 'TestRollbackIncidentNamesOnlyTheCarriersThatFailed'
 mutate rollback-disable-error-swallowed internal/rotation/provider.go \

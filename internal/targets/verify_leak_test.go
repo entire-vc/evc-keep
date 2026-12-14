@@ -89,7 +89,7 @@ func (f *verifyFixture) cases(t *testing.T) []struct {
 		spec readSpec
 	}{
 		{"mesh-agents", readSpec{Format: formatJSON, Path: f.write(t, "mesh-agents.json", meshAgents), Field: "agents[name=alpha].agent_key"}},
-		{"fiddler", readSpec{Format: formatJSON, Path: f.write(t, "fiddler.json", meshAgents), Field: "agents[name=alpha].agent_key"}},
+		{"agent-config", readSpec{Format: formatJSON, Path: f.write(t, "agent-config.json", meshAgents), Field: "agents[name=alpha].agent_key"}},
 		{"mcp-json", readSpec{Format: formatJSON, Path: f.write(t, ".mcp.json", mcp), Field: "mcpServers.evc-mesh.env.MESH_AGENT_KEY"}},
 		{"agent-env", readSpec{Format: formatEnv, Path: f.write(t, "agent.env", env), Field: "MESH_AGENT_KEY"}},
 	}
@@ -268,6 +268,17 @@ func TestVerifyEnvSyntaxTable(t *testing.T) {
 		if err != nil || got != tc.want {
 			t.Errorf("%s: got %q %v, want %q", name, got, err, tc.want)
 		}
+	}
+	// Values containing apostrophes (escaped as '\'' by envfile.go's shellQuote) verify cleanly.
+	withQuote := "pa'ss$word"
+	quotedLine := append([]byte("K="), shellQuote([]byte(withQuote))...)
+	quotedLine = append(quotedLine, '\n')
+	if got, err := verifySpec(readSpec{formatEnv, f.write(t, "sq.env", string(quotedLine)), "K"}, f.fp(t, withQuote), f.key); err != nil || got != VerifyMatch {
+		t.Fatalf("shellQuote single-quote roundtrip: got %q %v, want match", got, err)
+	}
+	// Trailing bare backslash or escape other than \' is still refused.
+	if _, err := verifySpec(readSpec{formatEnv, f.write(t, "bs.env", "K=abc\\\n"), "K"}, f.fp(t, v), f.key); !errors.Is(err, ErrWrite) {
+		t.Fatalf("trailing backslash: want refusal, got %v", err)
 	}
 	// Every form that needs a shell to be read is refused, one character each.
 	for name, line := range map[string]string{

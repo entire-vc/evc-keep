@@ -20,7 +20,18 @@ fail=0
 test=TestMeshUIBrowserScenario
 # The screenshot directory belongs to the baseline run of the CI job; a mutant
 # must not write there, or the artifact would show a red tree.
-run() { (cd "$1" && env -u KEEP_MESH_UI_SHOTS go test -tags mesh_ui_browser -count=1 -p 1 -timeout 240s -run "^$test\$" -v ./cmd/keep-server/app >"$2" 2>&1); }
+tags=mesh_ui_browser pkg=./cmd/keep-server/app
+run() { (cd "$1" && env -u KEEP_MESH_UI_SHOTS go test -tags "$tags" -count=1 -p 1 -timeout 240s -run "^$test\$" -v "$pkg" >"$2" 2>&1); }
+
+# Keep our private GOCACHE well below the 1 GiB /tmp tmpfs on the browser
+# runner; never touch a caller-owned GOCACHE.
+trim_gocache() {
+	[ -n "${gocache_owned_path:-}" ] || return 0
+	[ -d "$gocache_owned_path" ] || return 0
+	if [ "$(du -sk "$gocache_owned_path" | awk '{print $1}')" -gt 524288 ]; then
+		go clean -cache
+	fi
+}
 
 # Baseline: the scenario passes untouched and nothing is skipped.
 if ! mutation_apply_only; then
@@ -48,6 +59,7 @@ mutate() {
 		return
 	fi
 	mutation_applied "$name" && return
+	trim_gocache
 	if run "$work/tree" "$work/out"; then
 		echo "FAIL $name: the scenario stayed green with the property switched off"
 		fail=1
@@ -55,6 +67,8 @@ mutate() {
 		exit 1
 	elif ! grep -q -- '--- FAIL' "$work/out"; then
 		echo "FAIL $name: mutant did not reach a failing test (build error?)"
+		"$root/scripts/test-result-names.sh" "$work/tree" <"$work/out" ||
+			echo "FAIL diagnostics: test-result-names.sh exited $?"
 		fail=1
 	elif case "$step" in *" "*) ! grep -qF -- "$step" "$work/out" ;; *) ! grep -q -- "FAIL step=$step:" "$work/out" ;; esac; then
 		echo "FAIL $name: the scenario went red at another step (wanted $step)"

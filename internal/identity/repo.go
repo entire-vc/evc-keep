@@ -5,12 +5,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"io"
 	"log/slog"
 	"time"
 
+	"github.com/entire-vc/evc-keep/internal/audit"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -47,12 +50,30 @@ var ErrPrincipalNotFound = errors.New("identity: principal not found")
 // role, the agent loses it on its very next request" true without any
 // invalidation logic (this package's own acceptance requirement).
 type Repo struct {
-	db *pgxpool.Pool
+	db interface {
+		Exec(context.Context, string, ...any) (pgconn.CommandTag, error)
+		QueryRow(context.Context, string, ...any) pgx.Row
+		Query(context.Context, string, ...any) (pgx.Rows, error)
+		Begin(context.Context) (pgx.Tx, error)
+	}
+	journal      audit.TransactionalJournaler
+	recoveryLock *recoveryLockout
 }
 
 // NewRepo wraps an already-open pool (see internal/store.Open) as a Repo.
+// The methods that journal (session level, recovery codes, the console 2FA
+// setting) write to the R-AUD-1 journal on the same pool, in the same
+// transaction as their own change; see [Repo.WithJournal].
 func NewRepo(db *pgxpool.Pool) *Repo {
-	return &Repo{db: db}
+	return &Repo{db: db, journal: audit.NewJournal(db), recoveryLock: newRecoveryLockout()}
+}
+
+// WithJournal returns a copy of r that journals through j, e.g. a journal
+// configured with the server's logger and clock.
+func (r *Repo) WithJournal(j audit.TransactionalJournaler) *Repo {
+	c := *r
+	c.journal = j
+	return &c
 }
 
 // IssueParams describes the token [Repo.Issue] should mint.
@@ -65,7 +86,8 @@ type IssueParams struct {
 	// TokenID, when set, is the id the token is stored under; zero means a
 	// fresh one. A caller that must journal the id before the token exists
 	// (keep-server issue-admin-token) picks it first.
-	TokenID uuid.UUID
+	TokenID            uuid.UUID
+	IntegrationProfile IntegrationProfile
 }
 
 // IssueResult is [Repo.Issue]'s return value — Keep's own internal
@@ -135,7 +157,7 @@ func (r IssueResult) LogValue() slog.Value {
 // writing it can never accidentally reach for the wrong field name or
 // pick up a field this package didn't mean to expose. See [IssueResult.Response].
 //
-// It reaches the wire only through [IssueResponse.WireJSON]. json.Marshal
+// It reaches the wire only through the explicit issuance encoders. json.Marshal
 // refuses it: a generic encoder is also what a log call or an error path
 // reaches for when this value sits inside some other value, and the token
 // would go with it.
@@ -175,6 +197,13 @@ func (r IssueResponse) WireJSON() ([]byte, error) {
 		ExpiresAt: r.ExpiresAt,
 		CreatedAt: r.CreatedAt,
 	})
+}
+
+// WriteTokenHTML writes only escaped token text into the one-time Console
+// response. The repository and templating data retain the redacting type.
+func (r IssueResponse) WriteTokenHTML(w io.Writer) error {
+	_, err := io.WriteString(w, html.EscapeString(Reveal(r.Token)))
+	return err
 }
 
 // MarshalJSON always fails, like [IssueResult.MarshalJSON]: use
@@ -230,6 +259,9 @@ func (r *Repo) Issue(ctx context.Context, p IssueParams) (IssueResult, error) {
 	if err := r.principalExists(ctx, p.Kind, p.OrgID, p.PrincipalID); err != nil {
 		return IssueResult{}, err
 	}
+	if err := r.checkIssueProfile(ctx, p); err != nil {
+		return IssueResult{}, err
+	}
 
 	token, err := GenerateToken(p.Kind)
 	if err != nil {
@@ -246,9 +278,9 @@ func (r *Repo) Issue(ctx context.Context, p IssueParams) (IssueResult, error) {
 	now := time.Now().UTC()
 
 	_, err = r.db.Exec(ctx, `
-		INSERT INTO tokens (id, org_id, kind, principal_id, token_hash, last4, scope, expires_at, created_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
-		id, p.OrgID, string(p.Kind), p.PrincipalID, hash, last4, p.Scope, p.ExpiresAt, now)
+		INSERT INTO tokens (id, org_id, kind, principal_id, token_hash, last4, scope, expires_at, created_at, integration_profile)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+		id, p.OrgID, string(p.Kind), p.PrincipalID, hash, last4, p.Scope, p.ExpiresAt, now, p.IntegrationProfile)
 	if err != nil {
 		return IssueResult{}, fmt.Errorf("identity: issue token: %w", err)
 	}
@@ -264,12 +296,19 @@ func (r *Repo) Issue(ctx context.Context, p IssueParams) (IssueResult, error) {
 	}, nil
 }
 
-// principalExists checks that id names a real row of the right kind in
-// org. [Repo.Issue] uses it to refuse minting a token for a principal that
-// doesn't exist or belongs to a different organization; [Repo.Authenticate]
-// uses it to refuse a token whose principal has since been deleted — a
-// still-valid, unexpired, unrevoked token row must not keep authenticating
-// once the user/agent/service it names is gone.
+// IssueTx issues within the caller's transaction, so a principal, its
+// explicit grants, journal and token can commit or roll back together.
+// The caller must roll back on error and deliver the token only on success.
+func (r *Repo) IssueTx(ctx context.Context, tx pgx.Tx, p IssueParams) (IssueResult, error) {
+	if tx == nil {
+		return IssueResult{}, errors.New("identity: transaction is required")
+	}
+	return (&Repo{db: tx, journal: r.journal}).Issue(ctx, p)
+}
+
+// principalExists checks that id names a principal of the right kind in org
+// and that a user account is active. Both issuance and authentication use
+// this check so removing or blocking a user takes effect for credentials.
 func (r *Repo) principalExists(ctx context.Context, kind Kind, org, id uuid.UUID) error {
 	var table string
 	switch kind {
@@ -278,13 +317,13 @@ func (r *Repo) principalExists(ctx context.Context, kind Kind, org, id uuid.UUID
 	case KindService:
 		table = "services"
 	case KindUser:
-		table = "users"
+		table = "(SELECT id, org_id FROM users WHERE status = 'active') AS active_users"
 	default:
 		return fmt.Errorf("identity: invalid kind %q", kind)
 	}
 	var exists bool
-	q := fmt.Sprintf(`SELECT EXISTS(SELECT 1 FROM %s WHERE id = $1 AND org_id = $2)`, table)
-	if err := r.db.QueryRow(ctx, q, id, org).Scan(&exists); err != nil {
+	query := fmt.Sprintf(`SELECT EXISTS(SELECT 1 FROM %s WHERE id = $1 AND org_id = $2)`, table)
+	if err := r.db.QueryRow(ctx, query, id, org).Scan(&exists); err != nil {
 		return fmt.Errorf("identity: check principal: %w", err)
 	}
 	if !exists {
@@ -327,6 +366,8 @@ func (r *Repo) Authenticate(ctx context.Context, token Token) (Principal, error)
 	hash := HashToken(token)
 
 	var (
+		tokenID     uuid.UUID
+		profile     IntegrationProfile
 		orgID       uuid.UUID
 		principalID uuid.UUID
 		storedHash  []byte
@@ -335,10 +376,10 @@ func (r *Repo) Authenticate(ctx context.Context, token Token) (Principal, error)
 		revokedAt   *time.Time
 	)
 	row := r.db.QueryRow(ctx, `
-		SELECT org_id, principal_id, token_hash, scope, expires_at, revoked_at
+		SELECT org_id, principal_id, token_hash, scope, expires_at, revoked_at, id, integration_profile
 		FROM tokens WHERE token_hash = $1 AND kind = $2`,
 		hash, string(kind))
-	if err := row.Scan(&orgID, &principalID, &storedHash, &scope, &expiresAt, &revokedAt); err != nil {
+	if err := row.Scan(&orgID, &principalID, &storedHash, &scope, &expiresAt, &revokedAt, &tokenID, &profile); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return Principal{}, ErrTokenUnknown
 		}
@@ -358,15 +399,20 @@ func (r *Repo) Authenticate(ctx context.Context, token Token) (Principal, error)
 		return Principal{}, ErrTokenExpired
 	}
 
-	return r.livePrincipal(ctx, kind, orgID, principalID, scope)
+	p, err := r.livePrincipal(ctx, kind, orgID, principalID, scope)
+	if err != nil {
+		return Principal{}, err
+	}
+	if !profile.valid() || profile != p.IntegrationProfile || (profile != "" && kind != KindAgent) {
+		return Principal{}, ErrTokenUnknown
+	}
+	p.TokenID = tokenID
+	return p, nil
 }
 
 // livePrincipal turns an already-validated token (or session) row into a
 // Principal, checking that the principal it names still exists.
 func (r *Repo) livePrincipal(ctx context.Context, kind Kind, orgID, principalID uuid.UUID, scope string) (Principal, error) {
-	// A token surviving every check above still names a principal that may
-	// have been deleted since it was issued — a live token for a gone user,
-	// agent, or service must stop authenticating, not keep working forever.
 	if err := r.principalExists(ctx, kind, orgID, principalID); err != nil {
 		if errors.Is(err, ErrPrincipalNotFound) {
 			return Principal{}, ErrTokenUnknown
@@ -377,15 +423,14 @@ func (r *Repo) livePrincipal(ctx context.Context, kind Kind, orgID, principalID 
 	p := Principal{Kind: kind, ID: principalID, OrgID: orgID, Scope: scope}
 	if kind == KindAgent {
 		var sponsor uuid.UUID
-		err := r.db.QueryRow(ctx, `SELECT sponsor_user_id FROM agents WHERE id = $1 AND org_id = $2`, principalID, orgID).Scan(&sponsor)
+		err := r.db.QueryRow(ctx, `SELECT a.sponsor_user_id,a.integration_profile FROM agents a
+ JOIN users u ON u.org_id=a.org_id AND u.id=a.sponsor_user_id
+ WHERE a.id=$1 AND a.org_id=$2 AND a.status='active' AND u.status='active'`,
+			principalID, orgID).Scan(&sponsor, &p.IntegrationProfile)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return Principal{}, ErrTokenUnknown
+		}
 		if err != nil {
-			// principalExists just confirmed this row exists; a failure
-			// here is either a race with a concurrent delete or a real
-			// backend error, and either way this must not look like a
-			// caller-facing 401 authentication verdict.
-			if errors.Is(err, pgx.ErrNoRows) {
-				return Principal{}, ErrTokenUnknown
-			}
 			return Principal{}, fmt.Errorf("identity: authenticate: %w", err)
 		}
 		p.SponsorUserID = &sponsor
@@ -402,16 +447,41 @@ func (r *Repo) livePrincipal(ctx context.Context, kind Kind, orgID, principalID 
 // ErrTokenUnknown sentinel — a caller cannot distinguish any of those three
 // from the error alone, on purpose.
 func (r *Repo) Revoke(ctx context.Context, p Principal, tokenID uuid.UUID) error {
-	now := time.Now().UTC()
-	tag, err := r.db.Exec(ctx, `UPDATE tokens SET revoked_at = $1 WHERE id = $2 AND org_id = $3 AND revoked_at IS NULL`,
-		now, tokenID, p.OrgID)
+	tx, err := r.db.Begin(ctx)
 	if err != nil {
-		return fmt.Errorf("identity: revoke token: %w", err)
+		return fmt.Errorf("identity: revoke token: database error")
 	}
-	if tag.RowsAffected() == 0 {
-		return ErrTokenUnknown
+	defer func() { _ = tx.Rollback(ctx) }()
+	rec, err := r.revokeTx(ctx, tx, p, tokenID, nil, audit.ViaAPI)
+	if err != nil {
+		return err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("identity: revoke token: database error")
+	}
+	if rec != nil {
+		r.journal.LogCommitted(ctx, *rec)
 	}
 	return nil
+}
+
+// RevokeConsoleAgentTokenTx restricts revocation to a token belonging to
+// this agent. The caller commits both revocation and its Console audit.
+func (r *Repo) RevokeConsoleAgentTokenTx(ctx context.Context, tx pgx.Tx, admin Principal, agentID, tokenID uuid.UUID) (*audit.Record, error) {
+	return r.revokeTx(ctx, tx, admin, tokenID, &agentID, audit.ViaConsole)
+}
+
+func (r *Repo) revokeTx(ctx context.Context, tx pgx.Tx, p Principal, tokenID uuid.UUID, agentID *uuid.UUID, via audit.ActorVia) (*audit.Record, error) {
+	now := time.Now().UTC()
+	tag, err := tx.Exec(ctx, `UPDATE tokens SET revoked_at = $1 WHERE id = $2 AND org_id = $3 AND revoked_at IS NULL
+		AND ($4::uuid IS NULL OR (kind = 'a' AND principal_id = $4))`, now, tokenID, p.OrgID, agentID)
+	if err != nil {
+		return nil, fmt.Errorf("identity: revoke token: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return nil, ErrTokenUnknown
+	}
+	return r.appendIntegrationRevoked(ctx, tx, tokenID, p, via)
 }
 
 // UserRole looks up a user's role in exactly one scope of one
@@ -467,7 +537,14 @@ func (r *Repo) AgentExplicitGrants(ctx context.Context, org, agentID uuid.UUID) 
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("identity: agent grants: %w", err)
 	}
-	return out, nil
+	profile, err := r.agentProfile(ctx, org, agentID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return map[Permission]bool{}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return restrictProfilePermissions(profile, out), nil
 }
 
 // EffectiveAgentPermissions computes what p — an agent's own authenticated
@@ -499,7 +576,11 @@ func (r *Repo) EffectiveAgentPermissions(ctx context.Context, p Principal, scope
 	if err != nil {
 		return nil, err
 	}
-	return AgentPermissions(role, grants), nil
+	profile, err := r.agentProfile(ctx, p.OrgID, p.ID)
+	if err != nil {
+		return nil, err
+	}
+	return restrictProfilePermissions(profile, AgentPermissions(role, grants)), nil
 }
 
 // UserPermissions computes what userID may do in scope from their own
@@ -519,4 +600,43 @@ func (r *Repo) UserPermissions(ctx context.Context, org, userID uuid.UUID, scope
 		return map[Permission]bool{}, nil
 	}
 	return PermissionsForRole(role), nil
+}
+
+// ScopeInOrg reports whether the named scope object belongs to org.
+func (r *Repo) ScopeInOrg(ctx context.Context, org uuid.UUID, level string, id uuid.UUID) (bool, error) {
+	if org == uuid.Nil || id == uuid.Nil {
+		return false, nil
+	}
+	var q string
+	switch level {
+	case "org":
+		return id == org, nil
+	case "ws":
+		q = `SELECT EXISTS(SELECT 1 FROM workspaces WHERE org_id = $1 AND id = $2)`
+	case "proj":
+		q = `SELECT EXISTS(SELECT 1 FROM projects WHERE org_id = $1 AND id = $2)`
+	case "user":
+		q = `SELECT EXISTS(SELECT 1 FROM users WHERE org_id = $1 AND id = $2)`
+	default:
+		return false, nil
+	}
+	var exists bool
+	if err := r.db.QueryRow(ctx, q, org, id).Scan(&exists); err != nil {
+		return false, fmt.Errorf("identity: scope in org: %w", err)
+	}
+	return exists, nil
+}
+
+// ProjectInWorkspace reports whether proj belongs to ws within org.
+func (r *Repo) ProjectInWorkspace(ctx context.Context, org, ws, proj uuid.UUID) (bool, error) {
+	if org == uuid.Nil || ws == uuid.Nil || proj == uuid.Nil {
+		return false, nil
+	}
+	var exists bool
+	if err := r.db.QueryRow(ctx,
+		`SELECT EXISTS(SELECT 1 FROM projects WHERE org_id = $1 AND workspace_id = $2 AND id = $3)`,
+		org, ws, proj).Scan(&exists); err != nil {
+		return false, fmt.Errorf("identity: project in workspace: %w", err)
+	}
+	return exists, nil
 }

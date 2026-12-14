@@ -7,6 +7,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"log/slog"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -16,8 +17,10 @@ import (
 
 	"github.com/entire-vc/evc-keep/internal/obs"
 	"github.com/entire-vc/evc-keep/internal/runner"
+	"github.com/entire-vc/evc-keep/internal/runner/deploy"
 	"github.com/entire-vc/evc-keep/internal/runner/execrun"
 	"github.com/entire-vc/evc-keep/internal/runner/loop"
+	"github.com/entire-vc/evc-keep/internal/targets"
 	"github.com/entire-vc/evc-keep/pkg/runnerproto"
 )
 
@@ -95,7 +98,7 @@ func runRun(args []string) int {
 	if err != nil {
 		return fatal("server CA bundle is unreadable")
 	}
-	tr, err := loop.NewHTTPTransport(*server, cred, pool)
+	tr, err := loop.NewRenewingHTTPTransport(*server, cred, pool, *dir)
 	if err != nil {
 		return fatal("-server must be an https:// URL")
 	}
@@ -131,6 +134,7 @@ func runRun(args []string) int {
 		Discover:  runnerproto.NewDiscoverLimiter(policy),
 		Delivery:  cred.DeliveryKey,
 		Outbox:    outbox,
+		Deploy:    runnerDeployDeps(policy, log),
 		Log:       log,
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -153,3 +157,20 @@ func runRun(args []string) int {
 type discard struct{}
 
 func (discard) Write(p []byte) (int, error) { return len(p), nil }
+
+func runnerDeployDeps(policy runnerproto.HostPolicy, log *slog.Logger) deploy.Deps {
+	if !policy.SystemdCredPlaintextFallback {
+		return deploy.Deps{}
+	}
+	return deploy.Deps{
+		WriteOptions: []targets.Option{
+			targets.WithSystemdCredPlaintextFallback(func(string) {
+				if log != nil {
+					log.Warn("systemd credential target written via plaintext fallback",
+						"kind", string(runnerproto.TargetSystemdCredential),
+						"outcome", "plaintext_fallback")
+				}
+			}),
+		},
+	}
+}

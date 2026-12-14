@@ -63,7 +63,7 @@ func TestCreateThenCheckActiveSucceeds(t *testing.T) {
 	if err := repo.Create(ctx, org, runner, "runner-1.example.test", "serial-1", time.Now().Add(30*24*time.Hour)); err != nil {
 		t.Fatalf("Create: %v", err)
 	}
-	if err := repo.CheckActive(ctx, org, runner, "serial-1"); err != nil {
+	if err := repo.CheckActive(ctx, org, runner, "runner-1.example.test", "serial-1"); err != nil {
 		t.Fatalf("CheckActive: %v", err)
 	}
 }
@@ -72,7 +72,7 @@ func TestCheckActiveRejectsUnknownRunner(t *testing.T) {
 	repo, db := newRepo(t)
 	ctx := context.Background()
 	org := seedOrg(t, db)
-	if err := repo.CheckActive(ctx, org, newRunnerID(t), "serial-1"); err != ErrRunnerRejected {
+	if err := repo.CheckActive(ctx, org, newRunnerID(t), "h", "serial-1"); err != ErrRunnerRejected {
 		t.Fatalf("CheckActive for unknown runner: err = %v, want ErrRunnerRejected", err)
 	}
 }
@@ -89,7 +89,7 @@ func TestCheckActiveRejectsCrossOrg(t *testing.T) {
 	if err := repo.Create(ctx, orgA, runner, "h", "serial-1", time.Now().Add(time.Hour)); err != nil {
 		t.Fatal(err)
 	}
-	if err := repo.CheckActive(ctx, orgB, runner, "serial-1"); err != ErrRunnerRejected {
+	if err := repo.CheckActive(ctx, orgB, runner, "h", "serial-1"); err != ErrRunnerRejected {
 		t.Fatalf("CheckActive under the wrong org: err = %v, want ErrRunnerRejected", err)
 	}
 }
@@ -104,13 +104,13 @@ func TestCheckActiveRejectsRevoked(t *testing.T) {
 	if err := repo.Create(ctx, org, runner, "h", "serial-1", time.Now().Add(time.Hour)); err != nil {
 		t.Fatal(err)
 	}
-	if err := repo.CheckActive(ctx, org, runner, "serial-1"); err != nil {
+	if err := repo.CheckActive(ctx, org, runner, "h", "serial-1"); err != nil {
 		t.Fatalf("CheckActive before revoke: %v", err)
 	}
 	if err := repo.Revoke(ctx, org, runner); err != nil {
 		t.Fatalf("Revoke: %v", err)
 	}
-	if err := repo.CheckActive(ctx, org, runner, "serial-1"); err != ErrRunnerRejected {
+	if err := repo.CheckActive(ctx, org, runner, "h", "serial-1"); err != ErrRunnerRejected {
 		t.Fatalf("CheckActive after revoke: err = %v, want ErrRunnerRejected", err)
 	}
 }
@@ -126,10 +126,10 @@ func TestCheckActiveRejectsStaleSerialAfterRenewal(t *testing.T) {
 	if err := repo.UpdateCert(ctx, org, runner, "serial-1", "serial-2", time.Now().Add(30*24*time.Hour)); err != nil {
 		t.Fatalf("UpdateCert: %v", err)
 	}
-	if err := repo.CheckActive(ctx, org, runner, "serial-1"); err != ErrRunnerRejected {
+	if err := repo.CheckActive(ctx, org, runner, "h", "serial-1"); err != ErrRunnerRejected {
 		t.Fatalf("CheckActive with the pre-renewal serial: err = %v, want ErrRunnerRejected", err)
 	}
-	if err := repo.CheckActive(ctx, org, runner, "serial-2"); err != nil {
+	if err := repo.CheckActive(ctx, org, runner, "h", "serial-2"); err != nil {
 		t.Fatalf("CheckActive with the renewed serial: %v", err)
 	}
 }
@@ -173,7 +173,7 @@ func TestUpdateCertConcurrentSameSerial(t *testing.T) {
 	results := make(chan result, 2)
 	for _, serial := range []string{"serial-a", "serial-b"} {
 		go func() {
-			err := repo.CheckActive(ctx, org, runner, "serial-old")
+			err := repo.CheckActive(ctx, org, runner, "renew.example.test", "serial-old")
 			ready <- err
 			if err != nil {
 				return
@@ -219,11 +219,11 @@ func TestUpdateCertConcurrentSameSerial(t *testing.T) {
 	if successes != 1 || rejected != 1 {
 		t.Fatalf("concurrent updates: successes=%d rejected=%d, want one of each", successes, rejected)
 	}
-	if err := repo.CheckActive(ctx, org, runner, winner); err != nil {
+	if err := repo.CheckActive(ctx, org, runner, "renew.example.test", winner); err != nil {
 		t.Fatal("successful update returned an inactive serial")
 	}
 	for _, serial := range []string{"serial-old", loser} {
-		if err := repo.CheckActive(ctx, org, runner, serial); err != ErrRunnerRejected {
+		if err := repo.CheckActive(ctx, org, runner, "renew.example.test", serial); err != ErrRunnerRejected {
 			t.Fatal("original or rejected serial remained active")
 		}
 	}
@@ -256,7 +256,7 @@ func TestRevokeRefusesCrossOrg(t *testing.T) {
 		t.Fatalf("Revoke from the wrong org: err = %v, want ErrRunnerUnknown", err)
 	}
 	// Still active under its real org — the wrong-org attempt did nothing.
-	if err := repo.CheckActive(ctx, orgA, runner, "serial-1"); err != nil {
+	if err := repo.CheckActive(ctx, orgA, runner, "h", "serial-1"); err != nil {
 		t.Fatalf("CheckActive after a wrong-org revoke attempt: %v", err)
 	}
 }
@@ -288,7 +288,7 @@ func TestUpdateCertRejectsCrossOrg(t *testing.T) {
 	if err := repo.UpdateCert(ctx, orgB, id, "serial-1", "serial-2", time.Now().Add(time.Hour)); err != ErrRunnerUnknown {
 		t.Fatal("cross-org certificate update was not rejected")
 	}
-	if err := repo.CheckActive(ctx, orgA, id, "serial-1"); err != nil {
+	if err := repo.CheckActive(ctx, orgA, id, "h", "serial-1"); err != nil {
 		t.Fatal("cross-org attempt changed the certificate")
 	}
 	if err := repo.UpdateCert(ctx, orgA, id, "serial-1", "serial-2", time.Now().Add(time.Hour)); err != nil {

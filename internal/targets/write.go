@@ -29,6 +29,7 @@ var kindHandlers = map[runnerproto.TargetKind]kindHandler{
 	runnerproto.TargetSystemdCredential: systemdCredentialHandler{},
 	runnerproto.TargetMCPConfig:         jsonPathHandler{},
 	runnerproto.TargetHermesConfig:      hermesEnvHandler{},
+	runnerproto.TargetYAMLScalar:        yamlScalarHandler{},
 }
 
 // computeFingerprint is fingerprint.Compute behind a test seam, same
@@ -85,9 +86,6 @@ func Write(t runnerproto.Target, v secret.Value, agentUIDs, agentGIDs []int64, f
 	// written, not after a half-built file exists.
 	if err := t.Validate(); err != nil {
 		return "", denied("%v", err)
-	}
-	if t.Kind == runnerproto.TargetYAMLScalar {
-		return "", denied("YAML targets are read-only")
 	}
 	h, ok := kindHandlers[t.Kind]
 	if !ok {

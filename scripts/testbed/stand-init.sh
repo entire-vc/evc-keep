@@ -17,7 +17,8 @@ if [ ! -e /stand/server.env ]; then
   cat > /stand/server.env <<'ENV'
 export KEEP_DATABASE_URL='postgres://keep@postgres:5432/keep?sslmode=disable'
 export KEEP_ROOT_KEY_FILE=/stand/root-key
-export KEEP_HTTP_ADDR=:8080
+export KEEP_HTTP_ADDR=127.0.0.1:8080
+export KEEP_BEHIND_TLS_PROXY=1
 export KEEP_RUNNER_ADDR=:8443
 export KEEP_PUBLIC_URL=http://127.0.0.1:8080
 export KEEP_SERVER_TLS_CERT_FILE=/stand/server.pem

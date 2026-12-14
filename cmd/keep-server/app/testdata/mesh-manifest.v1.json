@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://mesh.entire.host/schemas/extensions/manifest.v1.json",
+  "$id": "https://schemas.example.com/extensions/manifest.v1.json",
   "title": "Mesh extension manifest v1",
   "type": "object",
   "additionalProperties": false,

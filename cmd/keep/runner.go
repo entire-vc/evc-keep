@@ -221,8 +221,7 @@ func runRunnerEnrollToken(args []string) int {
 	// ever landing in a shell history or a flag. Everything else — none
 	// of it secret — goes to stderr.
 	// Keep this pipe value unfiltered: the metadata JSON escaping policy
-	// excludes enrollment credentials (security contract section 4.3).
-	// https://mesh.entire.host/d/ca015950-a138-416f-accd-7915631eaab0
+	// excludes enrollment credentials (see docs/ for security contract).
 	fmt.Println(res.Token)
 	// Closed field list for the success line: token_id only as a canonical UUID,
 	// host only when the server echoes the operator's own -host, last4

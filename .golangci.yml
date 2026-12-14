@@ -213,6 +213,13 @@ linters:
         - pattern: '^identity\.Reveal$'
           pkg: '^github\.com/entire-vc/evc-keep/internal/identity$'
           msg: "token-reveal: an identity token's text is readable only in internal/identity"
+        # Recovery codes leave their redacting type only in internal/identity,
+        # where a new set is minted and hashed; a caller that shows the set to
+        # its owner gets its own exclusion below, by name. See probes
+        # "recovery-reveal-*" in scripts/check-import-boundaries.sh.
+        - pattern: '^identity\.RevealRecoveryCodes$'
+          pkg: '^github\.com/entire-vc/evc-keep/internal/identity$'
+          msg: "recovery-reveal: recovery codes are readable only in internal/identity"
 
   exclusions:
     rules:
@@ -253,6 +260,21 @@ linters:
       - path: '^internal/identity/[^/]+\.go$|^internal/api/[^/]+_test\.go$|^test/security/.*_test\.go$|^cmd/keep/cli_e2e_test\.go$'
         linters: [forbidigo]
         text: "token-reveal:"
+      # Root-anchored and depth-bounded like token-reveal: files directly in
+      # internal/identity only, never a subpackage or a nested lookalike.
+      - path: '^internal/identity/[^/]+\.go$'
+        linters: [forbidigo]
+        text: "recovery-reveal:"
+      # The security test presents a generated recovery code twice to the real
+      # HTTP second-step route. Only that test may reveal the fixture's codes.
+      - path: '^test/security/console_2fa_attack_test\.go$'
+        linters: [forbidigo]
+        text: "recovery-reveal:"
+      # The console response sink shows a newly issued set only to its owner.
+      # Adjacent files, tests and nested lookalikes remain forbidden.
+      - path: '^internal/api/console_recovery_codes\.go$'
+        linters: [forbidigo]
+        text: "recovery-reveal:"
       # plugins/mesh is a separate module whose end-to-end test drives the real
       # carrier engine (internal/targets) on tmp files and reads the fake test
       # value back from a carrier to compare. One test file, root-anchored; the
@@ -270,6 +292,12 @@ linters:
       - path: '^plugins/mesh/(ext|service)_test\.go$'
         linters: [depguard]
         text: "svctoken hands out token text"
+      # The console security fixture composes the real local backend and TOTP
+      # vault. Only this test file may import builtin; production boundaries
+      # and the other zone-internals findings remain enforced.
+      - path: '^test/security/console_2fa_fixture_test\.go$'
+        linters: [depguard]
+        text: "builtin provider internals are reachable only"
       - path: '^plugins/mesh/service_test\.go$'
         linters: [forbidigo]
         text: "expose-callers:"
