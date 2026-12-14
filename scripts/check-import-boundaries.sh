@@ -63,17 +63,18 @@ shard_take() {
 	shard_ran=$((shard_ran + 1))
 }
 
-# probe NAME RULE DIR IMPORT [STUBDIR]: the import must be rejected by the
+# probe NAME RULE DIR IMPORT [STUBDIR] [FILE]: the import must be rejected by the
 # named depguard rule itself; a rejection by any other rule does not count.
 probe() {
 	shard_take || return 0
 	name=$1 rule=$2 dir=$3 import=$4 stub=${5:-}
+	file=${6:-zz_boundary_probe.go}
 	mutation_snapshot "$work/tree"
 	mkdir -p "$work/tree/$dir"
 	pkg=$(basename "$dir")
 	case $pkg in keep*) pkg=main ;; esac
 	case $dir in web/intake) pkg=intakeweb ;; esac
-	cat >"$work/tree/$dir/zz_boundary_probe.go" <<GO
+	cat >"$work/tree/$dir/$file" <<GO
 package $pkg
 
 import _ "$import"
@@ -85,7 +86,7 @@ GO
 	if out=$(cd "$work/tree" && golangci-lint run --enable-only depguard ./... 2>&1); then
 		echo "FAIL $name: forbidden import of $import from $dir was not rejected"
 		fail=1
-	elif printf '%s' "$out" | grep -q "zz_boundary_probe.go.*list '$rule'"; then
+	elif printf '%s' "$out" | grep -F "$dir/$file:" | grep -q "list '$rule'"; then
 		echo "ok   $name: rejected by rule $rule"
 	else
 		echo "FAIL $name: lint failed, but not by rule $rule on the probe:"
@@ -121,12 +122,25 @@ allow() {
 # call NAME RULE DIR RECV STMT: a forbidigo boundary. The probe file declares
 # a parameter of type RECV and runs STMT; it must be rejected by forbidigo
 # with a message starting with "RULE:". EXPECT=allow flips it: the same
-# call from a permitted place must pass.
+# call from a permitted place must pass. FILE defaults to zz_boundary_probe.go;
+# MODE=without-console-exception removes only the exact sink's exclusion.
 call() {
 	shard_take || return 0
 	name=$1 rule=$2 dir=$3 recv=$4 stmt=$5 expect=${6:-deny}
+	file=${7:-zz_boundary_probe.go}
 	mutation_snapshot "$work/tree"
 	mkdir -p "$work/tree/$dir"
+	if [ "${8:-}" = without-console-exception ]; then
+		anchor="      - path: '^internal/api/console_recovery_codes\\.go$'"
+		if [ "$(grep -Fc "$anchor" "$work/tree/.golangci.yml" || true)" != 1 ]; then
+			echo "FAIL $name: expected exactly one console recovery exclusion"
+			fail=1
+			return
+		fi
+		awk '/^      - path: / && index($0, "console_recovery_codes") { skip=2; next } skip > 0 { skip--; next } { print }' \
+			"$work/tree/.golangci.yml" >"$work/tree/.golangci.yml.tmp"
+		mv "$work/tree/.golangci.yml.tmp" "$work/tree/.golangci.yml"
+	fi
 	# A receiver from internal/identity needs that package imported, unless
 	# the probe sits inside it.
 	idimp= iduse=
@@ -134,7 +148,12 @@ call() {
 		idimp='"github.com/entire-vc/evc-keep/internal/identity"'
 		iduse='var _ = identity.NewToken' ;;
 	esac
-	cat >"$work/tree/$dir/zz_boundary_probe.go" <<GO
+	if [ -f "$work/tree/$dir/$file" ]; then
+		# The exact console sink already imports identity; append the probe
+		# without replacing the production function that the exception covers.
+		printf '\nfunc zzBoundaryProbe(x %s) { %s }\n' "$recv" "$stmt" >>"$work/tree/$dir/$file"
+	else
+	cat >"$work/tree/$dir/$file" <<GO
 package $(basename "$dir")
 
 import (
@@ -149,6 +168,7 @@ $iduse
 
 func zzBoundaryProbe(x $recv) { $stmt }
 GO
+	fi
 	out=$(cd "$work/tree" && golangci-lint run --enable-only forbidigo ./... 2>&1) && ok=1 || ok=0
 	if [ "$expect" = allow ]; then
 		if [ $ok = 1 ]; then echo "ok   $name: allowed"; else
@@ -156,7 +176,7 @@ GO
 	elif [ $ok = 1 ]; then
 		echo "FAIL $name: call in $dir was not rejected"
 		fail=1
-	elif printf '%s' "$out" | grep -q "zz_boundary_probe.go.*$rule:"; then
+	elif printf '%s\n' "$out" | grep -F "$dir/$file:" | grep -q "$rule:"; then
 		echo "ok   $name: rejected by rule $rule"
 	else
 		echo "FAIL $name: lint failed, but not by rule $rule on the probe:"
@@ -473,6 +493,22 @@ call   reveal-in-identity-subpkg token-reveal internal/identity/zz identity.Toke
 call   reveal-nontest-in-security token-reveal test/security             identity.Token '_ = identity.Reveal(x)'
 call   reveal-nested-test-security token-reveal internal/api/test/security identity.Token '_ = identity.Reveal(x)'
 
+# Recovery codes: identity and the exact console response sink may reveal
+# text. The sink's exception must not trust adjacent files or nested paths.
+call recovery-reveal-console-sink recovery-reveal internal/api identity.RecoveryCodes '_ = identity.RevealRecoveryCodes(x)' allow console_recovery_codes.go
+call recovery-reveal-console-without-exception recovery-reveal internal/api identity.RecoveryCodes '_ = identity.RevealRecoveryCodes(x)' deny console_recovery_codes.go without-console-exception
+call recovery-reveal-console-neighbor recovery-reveal internal/api identity.RecoveryCodes '_ = identity.RevealRecoveryCodes(x)' deny console_recovery_codes_extra.go
+call recovery-reveal-console-test recovery-reveal internal/api identity.RecoveryCodes '_ = identity.RevealRecoveryCodes(x)' deny console_recovery_codes_test.go
+call recovery-reveal-console-nested-lookalike recovery-reveal internal/api/internal/api identity.RecoveryCodes '_ = identity.RevealRecoveryCodes(x)' deny console_recovery_codes.go
+call recovery-reveal-security-control recovery-reveal test/security identity.RecoveryCodes '_ = identity.RevealRecoveryCodes(x)' allow console_2fa_attack_test.go
+call recovery-reveal-security-neighbor recovery-reveal test/security identity.RecoveryCodes '_ = identity.RevealRecoveryCodes(x)' deny console_2fa_extra_test.go
+call recovery-reveal-security-nested recovery-reveal internal/api/test/security identity.RecoveryCodes '_ = identity.RevealRecoveryCodes(x)' deny console_2fa_attack_test.go
+call   recovery-reveal-from-api        recovery-reveal internal/api         identity.RecoveryCodes '_ = identity.RevealRecoveryCodes(x)'
+call   recovery-reveal-from-mcp        recovery-reveal internal/mcp         identity.RecoveryCodes '_ = identity.RevealRecoveryCodes(x)'
+call   recovery-reveal-func-value      recovery-reveal internal/catalog     identity.RecoveryCodes 'f := identity.RevealRecoveryCodes; _ = f(x)'
+call   recovery-reveal-in-identity     recovery-reveal internal/identity    RecoveryCodes          '_ = RevealRecoveryCodes(x)' allow
+call   recovery-reveal-in-identity-subpkg recovery-reveal internal/identity/zz identity.RecoveryCodes '_ = identity.RevealRecoveryCodes(x)'
+
 # Expose is a package function, not a method, so it cannot be reached through
 # an interface or a generic constraint, where forbidigo would no longer see
 # the type. These must not even compile.
@@ -492,6 +528,10 @@ func zzBypass(t identity.Token) { var r revealer = t; _ = r.Reveal() }' github.c
 probe  runner-from-catalog  zone-internals internal/catalog $m/internal/runner  internal/runner
 probe  targets-from-api     zone-internals internal/api     $m/internal/targets internal/targets
 probe  builtin-from-catalog zone-internals internal/catalog $m/internal/builtin internal/builtin
+# The real console fixture is the positive import control in this tree.
+# Its exact filename exemption must not trust adjacent or nested tests.
+probe builtin-security-neighbor zone-internals test/security $m/internal/builtin internal/builtin console_2fa_extra_test.go
+probe builtin-security-nested zone-internals internal/api/test/security $m/internal/builtin internal/builtin console_2fa_fixture_test.go
 probe  svctoken-from-api    zone-internals internal/api     $m/pkg/provider/svctoken
 probe  svctoken-from-mcp    zone-internals internal/mcp     $m/pkg/provider/svctoken
 probe  svctoken-from-audit  zone-internals internal/audit   $m/pkg/provider/svctoken

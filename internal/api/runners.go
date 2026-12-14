@@ -9,10 +9,12 @@ import (
 	"github.com/jackc/pgx/v5"
 	"log/slog"
 	"net/http"
+	"strconv"
 	"time"
 
 	"github.com/entire-vc/evc-keep/internal/apperr"
 	"github.com/entire-vc/evc-keep/internal/audit"
+	"github.com/entire-vc/evc-keep/internal/catalog"
 	"github.com/entire-vc/evc-keep/internal/enrolltoken"
 	"github.com/entire-vc/evc-keep/internal/identity"
 	"github.com/entire-vc/evc-keep/internal/mtls"
@@ -182,13 +184,23 @@ func writeEnrollTokenIssueError(w http.ResponseWriter, requestID string, err err
 // comes exclusively from redeeming the token; runner_id is generated fresh
 // here — internal/enrolltoken.Redeemed carries only OrgID, by design (a
 // token proves nothing about which runner will end up using it).
-func handleEnrollRunner(tokens *enrolltoken.Repo, runners *registry.Repo, certs CertIssuer, aud audit.Journaler, logger *slog.Logger) http.HandlerFunc {
+func handleEnrollRunner(tokens *enrolltoken.Repo, runners *registry.Repo, certs CertIssuer, aud audit.Journaler, logger *slog.Logger, tokenLimiter *limiter) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		requestID := reqid.FromContext(r.Context())
 
 		var req runnerEnrollRequest
 		if err := decodeJSON(w, r, &req); err != nil {
 			writeError(w, http.StatusBadRequest, apperr.ClassInvalidArgument, "malformed request body", requestID)
+			return
+		}
+
+		token := enrolltoken.NewToken(req.Token)
+		// Key the budget before CSR and database work. The digest treats
+		// issued and unissued tokens identically and keeps token text out of the limiter.
+		tokenKey := bucketKey{id: [16]byte(enrolltoken.HashToken(token))}
+		if allowed, wait := tokenLimiter.take(tokenKey); !allowed {
+			w.Header().Set("Retry-After", strconv.Itoa(wait))
+			writeRateLimited(w, r)
 			return
 		}
 
@@ -230,7 +242,7 @@ func handleEnrollRunner(tokens *enrolltoken.Repo, runners *registry.Repo, certs 
 			return
 		}
 
-		redeemed, err := tokens.Redeem(r.Context(), enrolltoken.NewToken(req.Token),
+		redeemed, err := tokens.Redeem(r.Context(), token,
 			enrolltoken.RedeemParams{Host: req.Host, PolicySHA256: req.PolicySHA256})
 		if err != nil {
 			if !errors.Is(err, enrolltoken.ErrTokenRejected) { // enroll token backend
@@ -239,7 +251,7 @@ func handleEnrollRunner(tokens *enrolltoken.Repo, runners *registry.Repo, certs 
 			}
 			if redeemed.OrgID != uuid.Nil {
 				appendRunnerDenial(r.Context(), aud, logger, runnerTrustRecord(requestID, redeemed.OrgID, uuid.Nil, "", audit.ActionRunnerEnroll, audit.StatusFailed)) // enroll denied audit
-			} else if redeemed.OrgID == uuid.Nil {
+			} else {
 				logRunnerAuditFailure(r.Context(), logger, requestID, "unauthenticated enrollment")
 			}
 			// enrolltoken.ErrTokenRejected is the one error Redeem returns
@@ -462,9 +474,16 @@ func requirePermission(repo *identity.Repo, perm identity.Permission) func(http.
 }
 
 func hasPermission(ctx context.Context, repo *identity.Repo, p identity.Principal, perm identity.Permission) (bool, error) {
-	scope := tenancy.Org(p.OrgID).String()
+	target := tenancy.Org(p.OrgID)
+	if p.IntegrationProfile != "" && p.Scope != target.String() {
+		return false, nil
+	}
+	scoped, err := catalog.ScopeContains(ctx, repo, p.OrgID, p.Scope, target)
+	if err != nil || !scoped {
+		return false, err
+	}
+	scope := target.String()
 	var perms map[identity.Permission]bool
-	var err error
 	if p.Kind == identity.KindAgent {
 		perms, err = repo.EffectiveAgentPermissions(ctx, p, scope)
 	} else {

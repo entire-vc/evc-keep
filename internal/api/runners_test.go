@@ -680,6 +680,41 @@ func TestRenewRunner_ValidCertificateSucceeds(t *testing.T) {
 	}
 }
 
+func TestRunnerRenewRejectsCertificateForDifferentRegistryHost(t *testing.T) {
+	handler, db, _, _ := fullRouter(t)
+	org := seedOrg(t, db)
+	host := "runner-1.example.test"
+	enrolled := enrollForTest(t, handler, db, org, adminToken(t, db, org), host)
+	leaf := parseCert(t, enrolled.Certificate)
+	csr, _ := runnerCSR(t)
+	request := runnerRenewRequest{CSR: csr}
+
+	// Change only the stored host. The leaf still has the correct issuer,
+	// runner ID and current serial.
+	setHost := func(host string) {
+		t.Helper()
+		if _, err := db.Exec(t.Context(), `UPDATE runners SET host = $1 WHERE id = $2 AND org_id = $3`, host, enrolled.RunnerID, org); err != nil {
+			t.Fatal("update runner host")
+		}
+	}
+	setHost("runner-2.example.test")
+	denied := doJSON(t, handler, http.MethodPost, "/runners/renew", request, "", leaf)
+	var failure struct {
+		Class   string `json:"error_class"`
+		Message string `json:"message"`
+	}
+	if denied.Code != http.StatusUnauthorized || json.Unmarshal(denied.Body.Bytes(), &failure) != nil ||
+		failure.Class != "unauthenticated" || failure.Message != "authentication failed" {
+		t.Fatalf("mismatched host status = %d, want a generic 401", denied.Code)
+	}
+
+	setHost(host)
+	accepted := doJSON(t, handler, http.MethodPost, "/runners/renew", request, "", leaf)
+	if accepted.Code != http.StatusOK {
+		t.Fatalf("matching host status = %d, want 200", accepted.Code)
+	}
+}
+
 func TestRenewRunner_NoCertificateRejected(t *testing.T) {
 	handler, db, _, _ := fullRouter(t)
 	org := seedOrg(t, db)
@@ -1096,10 +1131,10 @@ func TestRenewRunner_ConcurrentAuthenticatedRequests(t *testing.T) {
 	}
 	renewed := decodeCertResponse(t, winner)
 	cert := parseCert(t, renewed.Certificate)
-	if err := repo.CheckActive(ctx, org, enrolled.RunnerID, cert.SerialNumber.String()); err != nil {
+	if err := repo.CheckActive(ctx, org, enrolled.RunnerID, cert.DNSNames[0], cert.SerialNumber.String()); err != nil {
 		t.Fatal("successful renewal returned a stale certificate")
 	}
-	if err := repo.CheckActive(ctx, org, enrolled.RunnerID, leaf.SerialNumber.String()); err != registry.ErrRunnerRejected {
+	if err := repo.CheckActive(ctx, org, enrolled.RunnerID, leaf.DNSNames[0], leaf.SerialNumber.String()); err != registry.ErrRunnerRejected {
 		t.Fatal("original certificate remained active after renewal")
 	}
 	assertRunnerAudit(t, db, org, "runner.renew", "ok", "", "", 1)

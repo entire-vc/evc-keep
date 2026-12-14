@@ -35,7 +35,7 @@ func (r cachedCAResolver) CACert(_ context.Context, id uuid.UUID) ([]byte, bool,
 
 type acceptingRunner struct{}
 
-func (acceptingRunner) CheckActive(context.Context, uuid.UUID, uuid.UUID, string) error {
+func (acceptingRunner) CheckActive(context.Context, uuid.UUID, uuid.UUID, string, string) error {
 	return nil
 }
 

@@ -27,7 +27,6 @@ func TestAdoptIsSeparateReadOnlySignedAction(t *testing.T) {
 		t.Fatal("adoption lost its action or exact destination on the wire")
 	}
 	for name, change := range map[string]func(*Job){
-		"writer":     func(j *Job) { j.Action = ActionDeploy },
 		"other-kind": func(j *Job) { j.Target.Kind = TargetEnvFile },
 		"consumer":   func(j *Job) { j.Target.Consumer = "systemd:app.service" },
 		"unit":       func(j *Job) { j.Target.Unit = "app.service" },
@@ -42,7 +41,7 @@ func TestAdoptIsSeparateReadOnlySignedAction(t *testing.T) {
 		})
 	}
 	for _, k := range TargetKinds {
-		if k.SupportsAction(ActionDeploy) != (k != TargetYAMLScalar) || !k.SupportsAction(ActionVerify) || k.SupportsAction(ActionAdopt) != (k == TargetYAMLScalar) {
+		if !k.SupportsAction(ActionDeploy) || !k.SupportsAction(ActionVerify) || k.SupportsAction(ActionAdopt) != (k == TargetYAMLScalar) {
 			t.Fatal("target capabilities differ from the supported operations")
 		}
 	}
@@ -58,6 +57,11 @@ func TestAdoptRequiresExactHostGrantInAdditionToReadRule(t *testing.T) {
 	p.AdoptionTargets = []AdoptionTarget{{Path: j.Target.Path, Field: j.Target.Field}}
 	if err := Check(j, p); err != nil {
 		t.Fatal("explicit exact adoption grant refused")
+	}
+	deploy := j
+	deploy.Action = ActionDeploy
+	if Check(deploy, p) == nil {
+		t.Fatal("read-only target rule and adoption grant allowed deploy without allow_write")
 	}
 	for name, change := range map[string]func(*Job, *HostPolicy){
 		"neighbor-path":  func(j *Job, _ *HostPolicy) { j.Target.Path += ".other" },

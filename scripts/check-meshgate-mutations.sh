@@ -48,9 +48,9 @@ M=internal/meshgate/meshgate.go
 # and a no-op setting read (including removing the variable's dependency).
 dir=plugins/mesh
 pkg=.
-mutate settings-false-ignored internal/meshgate/opentx.go 'if !on {' 'if !on && false {' TestApprovalsViaMeshSettingDecidesTheCard
+mutate settings-false-ignored internal/meshgate/opentx.go 'if !on && !r.ConsoleOnly {' 'if false {' TestApprovalsViaMeshSettingDecidesTheCard internal/meshgate/opentx.go 'on, err := ts.ApprovalsViaMeshTx(ctx, tx, ws[0])' '_, err = ts.ApprovalsViaMeshTx(ctx, tx, ws[0])'
 mutate settings-read-noop internal/meshgate/opentx.go 'on, err := ts.ApprovalsViaMeshTx(ctx, tx, ws[0])' 'on, err := true, error(nil)' TestApprovalsViaMeshSettingDecidesTheCard
-mutate settings-true-ignored internal/meshgate/opentx.go 'if !on {' 'if on {' TestApprovalsViaMeshSettingDecidesTheCard
+mutate settings-true-ignored internal/meshgate/opentx.go 'if !on && !r.ConsoleOnly {' 'if on && !r.ConsoleOnly {' TestApprovalsViaMeshSettingDecidesTheCard
 dir=.
 pkg=./internal/deployment
 # Who may answer, and on what.
@@ -109,9 +109,14 @@ mutate leak-text-in-log       $M 'slog.String("kind", string(r)))
 pkg=./internal/meshext
 F=internal/meshext/federation.go
 mutate signin-link-dropped    $F '	if err := f.link(ctx, ws, meshUser, org, user); err != nil {' '	if err := error(nil); err != nil && meshUser == org {' TestSignInLinksTheMeshUser
+# A subject that is not a Mesh user id is refused twice: SignIn checks it, and
+# ExternalRef (identity.SubjectRef, scheme mesh) applies the same predicate, so
+# switching off either layer alone is equivalent and no test can tell. The
+# property is off only when both are, which is what this mutant does.
 mutate signin-subject-unparsed $F '	meshUser, err := uuid.Parse(claims.Subject)
-	if err != nil {' '	meshUser, _ := uuid.Parse(claims.Subject)
-	if false {'                                                                                                    TestSignInRefusesASubjectThatIsNotAnID
+	if err != nil || meshUser.String() != claims.Subject {' '	meshUser, _ := uuid.Parse(claims.Subject)
+	if false {'                                                                                                    TestSignInRefusesASubjectThatIsNotAnID \
+	internal/identity/subject.go '		if err != nil || id.String() != sub {' '		if false && (err != nil || id.String() != sub) {'
 mutate signin-link-error-ignored $F '		return fmt.Errorf("meshext: link mesh user: database error")' '		return nil'              TestSignInFailsClosedWhenTheLinkIsNotWritten
 pkg=./cmd/keep-server/app
 mutate approvers-not-approve  cmd/keep-server/app/meshgate.go '	return perms[identity.PermApprove], nil' '	return perms[identity.PermDeploy], nil' TestMeshGateApproversAreTheConsoleRole
@@ -128,7 +133,7 @@ mutate route-nil-backend       internal/api/mesh.go 'if inserted && ev.Type == m
 # The wiring: every new approval gets its card in the same transaction, a bad or
 # half configuration stops the start, and the timer cancels lapsed cards.
 pkg=./internal/deployment
-mutate confirm-dropped-deploy  internal/deployment/repo.go '	if out.ApprovalID != uuid.Nil && r.confirm != nil {' '	if false {' TestConfirmerCreatesTheCardWithTheApproval
+mutate confirm-dropped-deploy  internal/deployment/repo.go '	if out.ApprovalID != uuid.Nil && r.confirm != nil && !f.consoleOnly {' '	if false {' TestConfirmerCreatesTheCardWithTheApproval
 mutate confirm-error-ignored   internal/deployment/repo.go 'BindingHash: requestHash, ExpiresAt: approvalExpires}); err != nil {' 'BindingHash: requestHash, ExpiresAt: approvalExpires}); false {' TestConfirmerRefusalLeavesNoApproval
 mutate undo-skipped-deploy     internal/deployment/repo.go '			undo(ctx)' '			_ = undo' TestConfirmerUndoesTheCardWhenTheCommitFails
 mutate ambiguous-workspace-ok  internal/meshgate/opentx.go '	if len(ws) != 1 {' '	if len(ws) < 1 {' TestConfirmerRefusesAnAmbiguousWorkspace
@@ -215,9 +220,41 @@ mutate bindings-size-off-by-one plugins/mesh/cmd/keep-server/rotators.go 'io.Lim
 mutate bindings-size-both-off plugins/mesh/cmd/keep-server/rotators.go 'io.LimitReader(f, maxBindingsFile+1))
 	if err != nil || len(raw) > maxBindingsFile {' 'f)
 	if err != nil {' TestRotators_BindingsOverTheLimitAreRefusedBySizeAlone
-mutate rotate-token-path-relative-ok plugins/mesh/cmd/keep-server/rotators.go '!filepath.IsAbs(tok) || !filepath.IsAbs(bind)' '!filepath.IsAbs(bind)' TestRotators_ExistingFilesByRelativePathAreRefused
-mutate rotate-bindings-path-relative-ok plugins/mesh/cmd/keep-server/rotators.go '!filepath.IsAbs(tok) || !filepath.IsAbs(bind)' '!filepath.IsAbs(tok)' TestRotators_ExistingFilesByRelativePathAreRefused
-mutate rotate-abs-check-off plugins/mesh/cmd/keep-server/rotators.go '!filepath.IsAbs(tok) || !filepath.IsAbs(bind)' '(!filepath.IsAbs(tok) || !filepath.IsAbs(bind)) && false' TestRotators_ExistingFilesByRelativePathAreRefused
+mutate rotate-token-path-relative-ok plugins/mesh/cmd/keep-server/rotators.go '(tok != "" && !filepath.IsAbs(tok)) || !filepath.IsAbs(bind)' '!filepath.IsAbs(bind)' TestRotators_ExistingFilesByRelativePathAreRefused
+mutate rotate-bindings-path-relative-ok plugins/mesh/cmd/keep-server/rotators.go '(tok != "" && !filepath.IsAbs(tok)) || !filepath.IsAbs(bind)' '(tok != "" && !filepath.IsAbs(tok))' TestRotators_ExistingFilesByRelativePathAreRefused
+mutate rotate-abs-check-off plugins/mesh/cmd/keep-server/rotators.go '(tok != "" && !filepath.IsAbs(tok)) || !filepath.IsAbs(bind)' '((tok != "" && !filepath.IsAbs(tok)) || !filepath.IsAbs(bind)) && false' TestRotators_ExistingFilesByRelativePathAreRefused
+# Sealed mode: the rotators' token is the sealed service token, read on every
+# call, needed at start, and second to a token file.
+mutate rotator-sealed-token-cached plugins/mesh/cmd/keep-server/rotators.go '	return tokenFromSource(tokens), nil' '	cached, err := tokens.Token(context.Background())
+	return func(context.Context) (mesh.Token, error) { return mesh.Token(cached), err }, nil' TestRotators_SealedTokenIsReadPerCall
+mutate rotator-sealed-without-store-ok plugins/mesh/cmd/keep-server/rotators.go '	if tokens == nil {
+		return nil, errRotatorToken
+	}
+' '' TestRotators_SealedModeRefusesTheStartWithoutAToken
+mutate rotator-start-probe-dropped plugins/mesh/cmd/keep-server/rotators.go '	if _, err := src(context.Background()); err != nil {
+		return nil, err
+	}
+' '' TestRotators_SealedModeRefusesTheStartWithoutAToken
+mutate rotator-file-loses-precedence plugins/mesh/cmd/keep-server/rotators.go '	if file != "" {' '	if file != "" && tokens == nil {' TestRotators_TokenFileWinsOverTheSealedStore
+mutate rotator-sealed-token-logged plugins/mesh/cmd/keep-server/rotators.go '	if _, err := src(context.Background()); err != nil {
+		return nil, err
+	}' '	if tk, err := src(context.Background()); err != nil {
+		return nil, err
+	} else if logger != nil {
+		logger.Debug("rotator token " + string(tk))
+	}' TestRotators_SealedTokenNeverLeaks
+mutate rotator-sealed-token-in-error plugins/mesh/cmd/keep-server/rotators.go '		m, err := readBindings(bind)
+		if err != nil {
+			return nil, false, err
+		}' '		m, err := readBindings(bind)
+		if err != nil {
+			return nil, false, err
+		}
+		if _, ok := m[secretID.String()]; ok {
+			if tk, terr := src(ctx); terr == nil {
+				return nil, false, errors.New("token " + string(tk))
+			}
+		}' TestRotators_SealedTokenNeverLeaks
 MUTATION_OCCURRENCE=1 mutate cards-ignore-vault-source plugins/mesh/cmd/keep-server/cards.go '	if tokens != nil {' '	if false {' TestCardsAskTheVaultSourceOnEveryCall
 mutate cards-vault-token-cached plugins/mesh/cmd/keep-server/cards.go '	return func(ctx context.Context) (mesh.Token, error) {
 		tok, err := tokens.Token(ctx)' '	tok, err := tokens.Token(context.Background())
@@ -243,7 +280,19 @@ mutate gate-token-cause-forwarded $T '	if err != nil || !ok {
 		return "", errors.Join(ErrGateToken, err)' TestGateTokenRefusalsAreUnavailableAndNameNothing
 mutate gate-token-org-unchecked $T '	if err != nil || !ok {' '	if _ = ok; err != nil {' TestGateTokenRefusalsAreUnavailableAndNameNothing
 mutate gate-token-any-mesh-url $T '	if !sameOrigin(s.meshURL, installedFrom) {' '	if _ = installedFrom; false {' TestGateTokenRefusalsAreUnavailableAndNameNothing
-mutate gate-token-origin-host-only $T 'strings.EqualFold(ua.Scheme, ub.Scheme) && strings.EqualFold(ua.Host, ub.Host)' 'strings.EqualFold(ua.Hostname(), ub.Hostname())' TestGateTokenRefusalsAreUnavailableAndNameNothing
+mutate gate-token-origin-host-only $T 'asciiEqualFold(ua.Scheme, ub.Scheme) && asciiEqualFold(ua.Host, ub.Host)' 'asciiEqualFold(ua.Hostname(), ub.Hostname())' TestGateTokenRefusalsAreUnavailableAndNameNothing
+# A Unicode host is never the same origin, and hosts fold only A-Z: Unicode
+# case folding lets straße/straẞe, βόλος/βόλοσ and K/k pass while net/http
+# dials different names after IDNA mapping.
+mutate gate-token-origin-unicode-fold $T '	return h != "" && plainASCII(h) && strings.IndexByte(h, '"'"'%'"'"') < 0' '	return h != "" && strings.IndexByte(h, '"'"'%'"'"') < 0' TestGateTokenOriginIsASCIIOnly $T 'return asciiEqualFold(ua.Scheme, ub.Scheme) && asciiEqualFold(ua.Host, ub.Host)' 'return strings.EqualFold(ua.Scheme, ub.Scheme) && strings.EqualFold(ua.Host, ub.Host)'
+# An IPv6 zone is an interface name, which can be case-sensitive: a scoped
+# host is never the same origin. An empty host is never one either.
+mutate gate-token-origin-ipv6-zone $T 'strings.IndexByte(h, '"'"'%'"'"') < 0' 'strings.IndexByte(h, '"'"'%'"'"') >= -1' TestGateTokenOriginIsASCIIOnly
+mutate gate-token-origin-empty-host $T 'return h != "" && plainASCII(h)' 'return plainASCII(h)' TestGateTokenOriginIsASCIIOnly
+mutate gate-token-origin-ascii-check-noop $T 'func plainASCII(s string) bool {' 'func plainASCII(s string) bool {
+	return true' 'TestGateTokenOriginIsASCIIOnly|TestPlainASCIIBoundary'
+mutate gate-token-origin-no-fold $T 'func asciiLower(c byte) byte {' 'func asciiLower(c byte) byte {
+	return c' TestGateTokenOriginIsASCIIOnly
 mutate gate-token-empty-accepted $T '	if err != nil || tok == "" {' '	if err != nil {' TestGateTokenRefusalsAreUnavailableAndNameNothing
 mutate gate-vault-source-not-wired cmd/keep-server/app/meshgate.go '	return vaultGateToken{installs: meshext.NewRepo(pool), vault: vault, workspace: ws, meshURL: gate.URL}, nil' '	_, _ = ws, meshext.NewRepo; return nil, nil' TestMeshGateHandsThePluginTheVaultSourceOnlyForAWorkspace
 mutate gate-start-log-silent   cmd/keep-server/app/meshgate.go '			logger.Info("mesh gate on: actor token from " + from)' '			_ = from' TestMeshGateHandsThePluginTheVaultSourceOnlyForAWorkspace

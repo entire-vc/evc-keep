@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/entire-vc/evc-keep/internal/deployment"
 	"github.com/entire-vc/evc-keep/internal/testutil/canary"
 	"github.com/entire-vc/evc-keep/pkg/runnerproto"
 	"github.com/google/uuid"
@@ -102,13 +103,17 @@ func (f *deployFixture) addJob(t *testing.T, o jobOpts) {
 	nonce := make([]byte, 16)
 	_, _ = rand.Read(nonce)
 	hash := bytes.Repeat([]byte{7}, 32)
+	// The place key is the one Submit stores: an approval counts for every
+	// job laid at the same place, so a shared stand-in key would merge places.
+	place, err := deployment.PlaceKey(f.org, o.secret, o.runner, o.target)
+	must(t, err)
 	reqID := strings.ReplaceAll(reqRow.String(), "-", "")[:30]
 	_, err = f.pool.Exec(ctx, `INSERT INTO deployment_requests(id,org_id,request_id,request_hash,target_key,secret_id,version_id,runner_id,secret_scope_level,secret_scope_id,target,decision)
-	 VALUES($1,$2,$3,$4,$4,$5,$6,$7,'org',$2,$8,'queued')`, reqRow, f.org, reqID, hash, o.secret, versionID, o.runner, target)
+	 VALUES($1,$2,$3,$4,$9,$5,$6,$7,'org',$2,$8,'queued')`, reqRow, f.org, reqID, hash, o.secret, versionID, o.runner, target, place[:])
 	must(t, err)
 	if o.approved {
 		_, err = f.pool.Exec(ctx, `INSERT INTO approval_requests(id,org_id,deployment_request_id,binding_hash,target_key,requester_type,requester_id,requester_via,expires_at,status,decided_by,decided_at)
-		 SELECT $1,$2,$3,$4,$4,'user',u.id,'api',now()+interval '1 day',$5::text,CASE WHEN $5::text='requested' THEN NULL ELSE u.id END,CASE WHEN $5::text='requested' THEN NULL ELSE now() END FROM (SELECT id FROM users WHERE org_id=$2 LIMIT 1) u`, uuid.New(), f.org, reqRow, hash, o.approval)
+		 SELECT $1,$2,$3,$4,$6,'user',u.id,'api',now()+interval '1 day',$5::text,CASE WHEN $5::text='requested' THEN NULL ELSE u.id END,CASE WHEN $5::text='requested' THEN NULL ELSE now() END FROM (SELECT id FROM users WHERE org_id=$2 LIMIT 1) u`, uuid.New(), f.org, reqRow, hash, o.approval, place[:])
 		must(t, err)
 	}
 	var result any

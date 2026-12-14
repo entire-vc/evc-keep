@@ -11,15 +11,21 @@ import (
 	"context"
 	"log/slog"
 	"net/http"
+	"net/netip"
 	"strings"
 	"time"
 
+	"github.com/entire-vc/evc-keep/internal/apperr"
 	"github.com/entire-vc/evc-keep/internal/audit"
 	"github.com/entire-vc/evc-keep/internal/catalog"
+	"github.com/entire-vc/evc-keep/internal/deployment"
 	"github.com/entire-vc/evc-keep/internal/enrolltoken"
 	"github.com/entire-vc/evc-keep/internal/identity"
+	"github.com/entire-vc/evc-keep/internal/identity/oidc"
 	"github.com/entire-vc/evc-keep/internal/mtls"
 	"github.com/entire-vc/evc-keep/internal/registry"
+	"github.com/entire-vc/evc-keep/internal/reqid"
+	"github.com/entire-vc/evc-keep/internal/rotation"
 	"github.com/entire-vc/evc-keep/internal/tenancy"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -49,50 +55,85 @@ type routeEntry struct {
 // this function never itself calls either, so it is safe to call with both
 // nil purely to enumerate the table (see the cross-check test).
 func routeTable(ir *identity.Repo, logger *slog.Logger, pool *pgxpool.Pool, input InputService, dep DeploymentService, rot RotationService, publicURL string, notifier ApprovalNotifier, carriersSvc CarrierService, restarts RestartQueue) []routeEntry {
+	return routeTableWithDeps(ir, logger, pool, Deps{
+		Input:       input,
+		Deployments: dep,
+		Rotations:   rot,
+		PublicURL:   publicURL,
+		Notifier:    notifier,
+		Carriers:    carriersSvc,
+		Restarts:    restarts,
+	})
+}
+
+func routeTableWithDeps(ir *identity.Repo, logger *slog.Logger, pool *pgxpool.Pool, deps Deps) []routeEntry {
 	tr := tenancy.New(pool)
 	cat := catalog.New(pool)
-	aud := audit.NewJournal(pool).WithLogger(logger)
+	aud := deps.Audit
+	if aud == nil {
+		aud = audit.NewJournal(pool).WithLogger(logger)
+	}
 
 	sec := &secretRoutes{logger: logger, tr: tr, ir: ir, cat: cat, aud: aud}
+	rm := &runnerMetadataRoutes{pool: pool, ir: ir}
 	tok := &tokenRoutes{ir: ir, aud: aud, log: logger}
-	avr := &auditRoutes{pool: pool}
+	auditLimit := deps.AuditVerifyLimit
+	if auditLimit.PerMinute <= 0 {
+		auditLimit.PerMinute = defaultAuditVerifyPerMinute
+	}
+	if auditLimit.Burst <= 0 {
+		auditLimit.Burst = defaultAuditVerifyBurst
+	}
+	avr := &auditRoutes{pool: pool, ir: ir, limit: newLimiter(auditLimit), logger: logger}
 	in := &inputRoutes{sec: sec, pool: pool}
-	in.svc = input
-	cr := &carrierRoutes{sec: sec, svc: carriersSvc}
+	in.svc = deps.Input
+	cr := &carrierRoutes{sec: sec, svc: deps.Carriers}
 	cv := &carrierVerifyRoutes{sec: sec}
-	cv.svc, _ = dep.(CarrierVerifyService)
+	cv.svc, _ = deps.Deployments.(CarrierVerifyService)
 	cd := &carrierDiscoverRoutes{ir: ir}
-	cd.svc, _ = dep.(CarrierDiscoverService)
-	ro := &rotateRoutes{sec: sec, svc: rot, input: input, publicURL: publicURL}
-	rs := &restartRoutes{q: restarts}
-	dr := &deploymentRoutes{sec: sec, svc: dep, aud: aud, publicURL: publicURL, notifier: notifier, logger: logger}
+	cd.svc, _ = deps.Deployments.(CarrierDiscoverService)
+	ro := &rotateRoutes{sec: sec, svc: deps.Rotations, runs: rotation.NewRuns(pool), input: deps.Input, publicURL: deps.PublicURL}
+	rs := &restartRoutes{q: deps.Restarts}
+	dr := &deploymentRoutes{sec: sec, svc: deps.Deployments, exec: deps.Exec, aud: aud, publicURL: deps.PublicURL, notifier: deps.Notifier, logger: logger}
 	ca := &carrierAdoptRoutes{sec: sec, dr: dr}
-	ca.svc, _ = dep.(CarrierAdoptionService)
+	ca.svc, _ = deps.Deployments.(CarrierAdoptionService)
+	intakeLimiter := newLimiter(limitWithDefaults(deps.IntakeIPLimit, defaultIntakePerMinute, defaultIntakeBurst))
+	limitIntake := func(next http.HandlerFunc) http.HandlerFunc {
+		return ipRateLimit(intakeLimiter, deps.TrustedProxies, func(w http.ResponseWriter, r *http.Request) {
+			writeError(w, http.StatusTooManyRequests, apperr.ClassRateLimited, "rate limited", reqid.FromContext(r.Context()))
+		}, next)
+	}
 
-	return []routeEntry{
+	return append(deviceRoutes(ir, deps.PublicURL, deps.TrustedProxies...), []routeEntry{
 		{Method: "POST", Pattern: "/v1/input-links", Auth: true, Handler: in.issue},
 		{Method: "GET", Pattern: "/v1/input-links/{request_id}", Auth: true, Handler: in.status},
 		{Method: "POST", Pattern: "/v1/restarts/claim", Auth: true, Poller: true, Handler: rs.claim},
 		{Method: "POST", Pattern: "/v1/restarts/{request_id}/ack", Auth: true, Poller: true, Handler: rs.ack},
+		{Method: "PUT", Pattern: "/v1/exec-templates/{template_id}", Auth: true, Handler: dr.putExecTemplate},
+		{Method: "POST", Pattern: "/v1/exec-with-secret", Auth: true, Handler: dr.submitExec},
 		{Method: "POST", Pattern: "/v1/deployments", Auth: true, Handler: dr.submit},
 		{Method: "GET", Pattern: "/v1/deployments/{request_id}", Auth: true, Handler: dr.status},
 		{Method: "POST", Pattern: "/v1/carriers/verify", Auth: true, Handler: cv.submit},
 		{Method: "GET", Pattern: "/v1/carriers/verify/{request_id}", Auth: true, Handler: cv.status},
 		{Method: "GET", Pattern: "/input/assets.js", Auth: false, Handler: inputScript},
-		{Method: "GET", Pattern: "/input/{token}", Auth: false, Handler: in.page},
-		{Method: "POST", Pattern: "/input/{token}", Auth: false, Handler: in.complete},
+		{Method: "GET", Pattern: "/input/{token}", Auth: false, Handler: limitIntake(in.page)},
+		{Method: "POST", Pattern: "/input/{token}", Auth: false, Handler: limitIntake(in.complete)},
 		{Method: "GET", Pattern: "/healthz", Auth: false, Handler: handleHealthz},
 		{Method: "GET", Pattern: "/readyz", Auth: false, Handler: handleReadyz(pool)},
 		{Method: "GET", Pattern: "/version", Auth: false, Handler: handleVersion},
 		{Method: "GET", Pattern: "/orgs/{org_id}/secrets", Auth: true, Handler: sec.handleListSecrets},
+		{Method: "GET", Pattern: "/orgs/{org_id}/runners", Auth: true, Handler: rm.list},
+		{Method: "GET", Pattern: readMappingPath, Auth: true, Handler: readIntegrationMapping(ir)},
 		{Method: "POST", Pattern: "/orgs/{org_id}/secrets", Auth: true, Handler: sec.handleCreateSecret},
 		{Method: "GET", Pattern: "/orgs/{org_id}/secrets/{secret_id}", Auth: true, Handler: sec.handleSecretMeta},
 		{Method: "GET", Pattern: "/orgs/{org_id}/secrets/{secret_id}/versions", Auth: true, Handler: sec.handleListVersions},
 		{Method: "POST", Pattern: "/orgs/{org_id}/secrets/{secret_id}/carriers", Auth: true, Handler: cr.register},
 		{Method: "GET", Pattern: "/orgs/{org_id}/secrets/{secret_id}/carriers", Auth: true, Handler: cr.list},
+		{Method: "POST", Pattern: "/orgs/{org_id}/secrets/{secret_id}/carriers/{carrier_id}/retire", Auth: true, Handler: cr.retire},
 		{Method: "POST", Pattern: "/orgs/{org_id}/secrets/{secret_id}/carriers/adopt", Auth: true, Handler: ca.submit},
 		{Method: "GET", Pattern: "/orgs/{org_id}/secrets/{secret_id}/carriers/adopt/{request_id}", Auth: true, Handler: ca.status},
 		{Method: "POST", Pattern: "/orgs/{org_id}/secrets/{secret_id}/rotate", Auth: true, Handler: ro.start},
+		{Method: "GET", Pattern: "/orgs/{org_id}/secrets/{secret_id}/rotations", Auth: true, Handler: ro.history},
 		{Method: "GET", Pattern: "/orgs/{org_id}/secrets/{secret_id}/rotate/{request_id}", Auth: true, Handler: ro.status},
 		{Method: "POST", Pattern: "/orgs/{org_id}/secrets/{secret_id}/carriers/verify", Auth: true, Handler: cv.submitOrg},
 		{Method: "GET", Pattern: "/orgs/{org_id}/secrets/{secret_id}/carriers/verify/{request_id}", Auth: true, Handler: cv.statusOrg},
@@ -101,7 +142,7 @@ func routeTable(ir *identity.Repo, logger *slog.Logger, pool *pgxpool.Pool, inpu
 		{Method: "POST", Pattern: "/orgs/{org_id}/tokens", Auth: true, Handler: tok.handleIssueToken},
 		{Method: "POST", Pattern: "/orgs/{org_id}/tokens/{token_id}/revoke", Auth: true, Handler: tok.handleRevokeToken},
 		{Method: "GET", Pattern: "/orgs/{org_id}/audit/verify", Auth: true, Handler: avr.handleVerify},
-	}
+	}...)
 }
 
 // Deps is every dependency [NewRouter] needs beyond the database pool
@@ -114,12 +155,30 @@ func routeTable(ir *identity.Repo, logger *slog.Logger, pool *pgxpool.Pool, inpu
 // one place allowed to import internal/builtin/orgpki as well as this
 // package.
 type Deps struct {
-	Jobs RunnerJobs
+	DeviceConnect identity.DeviceConnectService
+	Jobs          RunnerJobs
 	// Catalog tunes the per-principal limit on the secret catalog routes;
 	// the zero value means 60 requests a minute, burst 20.
 	Catalog CatalogLimit
+	// AuditVerifyLimit tunes the per-org rate limit on GET /orgs/{org_id}/audit/verify;
+	// the zero value means 2 requests a minute, burst 2.
+	AuditVerifyLimit CatalogLimit
+	// TrustedProxies names reverse-proxy CIDRs whose X-Forwarded-For selects the
+	// client IP for pre-authentication IP rate limiters.
+	TrustedProxies []netip.Prefix
+	// AuthIPLimit tunes per-client-IP limits on POST /console/login and
+	// POST /console/login/2fa (zero defaults to 30/min, burst 20).
+	AuthIPLimit CatalogLimit
+	// EnrollIPLimit tunes per-client-IP limits on POST /runners/enroll
+	// (zero defaults to 20/min, burst 10).
+	EnrollIPLimit CatalogLimit
+	// IntakeIPLimit tunes per-client-IP limits on GET/POST /input/{token}
+	// (zero defaults to 30/min, burst 15).
+	IntakeIPLimit CatalogLimit
 	// Deployments serves POST /v1/deployments; nil answers not_ready.
 	Deployments DeploymentService
+	// Exec exposes the opt-in nonproduction version-pair contract.
+	Exec ExecService
 	// Rotations serves POST .../secrets/{secret_id}/rotate; nil answers not_ready.
 	Rotations RotationService
 	// Restarts serves the restart poller routes; nil answers not_ready.
@@ -130,6 +189,13 @@ type Deps struct {
 	// it also implements ApprovalService, and otherwise the console shows
 	// "unavailable" (login still works).
 	Approvals ApprovalService
+	// ConsoleTOTP is the second factor of console sign-in; nil means no
+	// user can enroll or pass a TOTP code (recovery codes still work).
+	ConsoleTOTP   ConsoleTOTP
+	ConsoleAlerts ConsoleAlertChannels
+	// ConsoleOIDC optionally supplies the public client's HTTP transport and
+	// state store (tests use a real TLS IdP). Nil builds the configured RP.
+	ConsoleOIDC *oidc.RP
 	// Notifier announces new approvals to a chat; nil means no channel.
 	Notifier ApprovalNotifier
 	Input    InputService
@@ -164,6 +230,9 @@ func NewRouter(logger *slog.Logger, pool *pgxpool.Pool, deps Deps) http.Handler 
 	if ir == nil {
 		ir = identity.NewRepo(pool)
 	}
+	if deps.DeviceConnect == nil {
+		deps.DeviceConnect = identity.NewDeviceService(ir)
+	}
 	aud := deps.Audit
 	if aud == nil {
 		aud = audit.NewJournal(pool).WithLogger(logger)
@@ -171,7 +240,7 @@ func NewRouter(logger *slog.Logger, pool *pgxpool.Pool, deps Deps) http.Handler 
 	mux := http.NewServeMux()
 	catalogLimiter := newLimiter(deps.Catalog)
 
-	for _, e := range routeTable(ir, logger, pool, deps.Input, deps.Deployments, deps.Rotations, deps.PublicURL, deps.Notifier, deps.Carriers, deps.Restarts) {
+	for _, e := range routeTableWithDeps(ir, logger, pool, deps) {
 		h := logged(e.Pattern, logger, e.Handler)
 		var handler http.Handler = h
 		if e.Auth {
@@ -183,7 +252,11 @@ func NewRouter(logger *slog.Logger, pool *pgxpool.Pool, deps Deps) http.Handler 
 			if limitedRoute(e.Pattern) {
 				handler = limitMiddleware(catalogLimiter, logger, e.Pattern)(handler)
 			}
-			handler = authenticate(ir, logger, e.Poller)(handler)
+			if e.Pattern == readMappingPath {
+				handler = identity.RequireMappingReadAuth(ir, logger)(handler)
+			} else {
+				handler = authenticate(ir, logger, e.Poller)(handler)
+			}
 		}
 		mux.Handle(e.Method+" "+e.Pattern, handler)
 	}
@@ -198,14 +271,33 @@ func NewRouter(logger *slog.Logger, pool *pgxpool.Pool, deps Deps) http.Handler 
 		approvals, _ = deps.Deployments.(ApprovalService)
 	}
 	approvals = withRotationApprovals(approvals, deps.Rotations)
-	registerConsole(mux, logger, ir, approvals, deps.PublicURL)
+	approvals = withRetireApprovals(approvals, deps.Carriers)
+	journal, _ := aud.(audit.TransactionalJournaler)
+	policies := deployment.NewRepo(pool, journal)
+	var incidents *rotation.IncidentRepo
+	if pool != nil {
+		incidents = rotation.NewIncidentRepo(pool, journal)
+	}
+	consoleTokens := deps.Tokens
+	if consoleTokens == nil && pool != nil {
+		consoleTokens = enrolltoken.NewRepo(pool)
+	}
+	registerConsoleWithLimits(mux, logger, ir, approvals, policies, deps.ConsoleTOTP, deps.PublicURL, oidc.NewUsers(pool), deps.ConsoleOIDC, deps.TrustedProxies, deps.AuthIPLimit, deps.ConsoleAlerts, incidents, consoleCredentials{pool: pool, journal: journal, tokens: consoleTokens})
+	registerConsoleConnect(mux, logger, ir, deps.ConsoleTOTP, deps.PublicURL, deps.DeviceConnect)
+	registerIntegrationMappingConsole(mux, logger, ir, deps.PublicURL)
 	mux.Handle("POST /runners/enroll-tokens",
 		logged("/runners/enroll-tokens", logger, admin(handleIssueEnrollToken(deps.Tokens, aud)).ServeHTTP))
 	mux.Handle("POST /runners/{runner_id}/revoke",
 		logged("/runners/{runner_id}/revoke", logger, admin(handleRevokeRunner(deps.Runners, aud)).ServeHTTP))
 
+	enrollIPLimiter := newLimiter(limitWithDefaults(deps.EnrollIPLimit, defaultEnrollPerMinute, defaultEnrollBurst))
+	enrollTokenLimiter := newLimiter(CatalogLimit{PerMinute: defaultEnrollTokenPerMinute, Burst: defaultEnrollTokenBurst})
+	// Enrollment needs native TLS. An L4 peer cannot sanitize HTTP headers,
+	// so the IP budget uses the socket peer even when proxies are trusted for other routes.
+	enrollHandler := ipRateLimit(enrollIPLimiter, nil, writeRateLimited,
+		handleEnrollRunner(deps.Tokens, deps.Runners, deps.Certs, aud, logger, enrollTokenLimiter))
 	mux.Handle("POST /runners/enroll",
-		logged("/runners/enroll", logger, chain(requireTLS)(handleEnrollRunner(deps.Tokens, deps.Runners, deps.Certs, aud, logger)).ServeHTTP))
+		logged("/runners/enroll", logger, chain(requireTLS)(enrollHandler).ServeHTTP))
 
 	runnerMTLS := chain(requireTLS, mtls.RequireMTLSWithRejection(deps.CA, deps.Runners, logger, func(ctx context.Context, p mtls.Principal, requestID string) {
 		appendRunnerRenewDenial(ctx, aud, logger, p, requestID)
@@ -265,7 +357,24 @@ func NewRouter(logger *slog.Logger, pool *pgxpool.Pool, deps Deps) http.Handler 
 		}
 	}
 
-	return withRequestID(pollerGate(ir, mux))
+	return deviceCache(integrationMappingHeaders(mux, withRequestID(integrationGate(ir, mux, pollerGate(ir, mux)))))
+}
+
+// NewHealthRouter builds the restricted router for the plain HTTP listener:
+// only GET /healthz, GET /readyz, and GET /version are served, and every other
+// route or method answers 404 Not Found.
+func NewHealthRouter(logger *slog.Logger, pool *pgxpool.Pool) http.Handler {
+	mux := http.NewServeMux()
+	mux.Handle("GET /healthz", logged("/healthz", logger, handleHealthz))
+	mux.Handle("GET /readyz", logged("/readyz", logger, handleReadyz(pool)))
+	mux.Handle("GET /version", logged("/version", logger, handleVersion))
+	return withRequestID(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			http.NotFound(w, r)
+			return
+		}
+		mux.ServeHTTP(w, r)
+	}))
 }
 
 // limitedRoute reports whether the per-principal catalog limit applies: the
@@ -275,6 +384,7 @@ func NewRouter(logger *slog.Logger, pool *pgxpool.Pool, deps Deps) http.Handler 
 func limitedRoute(pattern string) bool {
 	return strings.HasPrefix(pattern, "/orgs/{org_id}/secrets") ||
 		strings.HasPrefix(pattern, "/v1/deployments") ||
+		strings.HasPrefix(pattern, "/v1/exec") ||
 		strings.HasPrefix(pattern, "/v1/input-links")
 }
 

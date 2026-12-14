@@ -29,6 +29,9 @@ deployments run without a person's approval is the organization's deployment
 policy, set by the operator with `keep-server set-deploy-policy`
 (`docs/deploy-policy.md`).
 
+The [opt-in exec contract](docs/exec-with-secret.md) passes two versions of
+one builtin secret to a fixed executable after a bound console AAL2 approval.
+
 A `systemd-credential` carrier is verified under the unit of its last deploy.
 
 Carriers are tracked in a registry. `keep carriers discover` has a runner scan
@@ -57,6 +60,9 @@ organization, a value typed by a person into a browser, `keep list` and `keep mc
 showing only metadata, a runner that writes the file and checks the service that
 reads it, and a verified audit journal. CI runs that page verbatim in a clean
 container (job `quickstart`), so it does not drift from the code.
+
+For console sign-in through an identity provider, see
+[OpenID Connect configuration](docs/console-oidc.md).
 
 ## Goals
 
@@ -125,16 +131,20 @@ released, and answered with `Cache-Control: no-store`. Details:
 | `projects:read` | Takes the projects from that snapshot (id, slug, name, archived) and keeps them in its mirror. | Creates, edits or archives no project. Reads no task or document. |
 | `members:read` | Takes the members from that snapshot (user id and role) and keeps them in its mirror; a member Mesh no longer reports is marked, not deleted. | Reads no email, name or profile. Invites or removes no one. A Mesh membership grants no right in Keep. |
 | `agents:read` | Takes the agents from that snapshot (id, slug, sponsoring user) and keeps them in its mirror. | Creates, edits or deletes no agent. |
-| `agent_keys:read` | Keeps the key id, label and state (active, revoked) of agent keys, from the snapshot's active keys and the `agent.key.*` events. Keep makes no call to the agent-keys API under this permission. | Never sees or stores a key's secret part. Issues, rotates or revokes no key: that is the separate `keep-rotator` extension ([service account](docs/mesh-service-account.md)). |
 | `tasks:write` | When `KEEP_MESH_EXTENSION=1` and the card settings are configured, opens a confirmation card for a Keep request that needs a person's approval (`POST /api/v1/projects/{id}/tasks`), binds it to the request (`PUT /api/v1/tasks/{id}/external-ref`, request id and hash), arms its human gate, and moves it to cancelled when the request lapses. The card holds the secret's name and class, the target kind and the request id. | Puts no secret value, provider text or free text of the request on a card. Reads, edits or moves no other card. |
 
-Keep asks for no other right. It writes no comment to Mesh, so it does not
-ask for `comments:write`. It does not ask for `secrets:write` either: Mesh
-maps no call of an extension to that right, and the other direction, Mesh
-storing the values of its extension settings in Keep (`PUT` and
-`POST .../resolve` under `/orgs/{org_id}/mesh/secrets/{ref}`), is Keep's own
-API, authenticated by the install's events secret, and needs no right in
-Mesh. Keep answers a write with `ref`, `version` and `fingerprint` only.
+Keep asks for no other right. It makes no call to the agent-keys API, so it
+does not ask for `agent_keys:read`: agent-key metadata (key id, label and
+state, never the secret part) comes from the hierarchy snapshot and the
+`agent.key.*` events, while reading and rotating agent keys belongs to the
+separate `keep-rotator` extension ([service account](docs/mesh-service-account.md)).
+It writes no comment to Mesh, so it does not ask for `comments:write`. It does
+not ask for `secrets:write` either: Mesh maps no call of an extension to that
+right, and the other direction, Mesh storing the values of its extension
+settings in Keep (`PUT` and `POST .../resolve` under
+`/orgs/{org_id}/mesh/secrets/{ref}`), is Keep's own API, authenticated by the
+install's events secret, and needs no right in Mesh. Keep answers a write with
+`ref`, `version` and `fingerprint` only.
 
 ### Events
 
@@ -162,7 +172,16 @@ other domain.
 | Slot | What it shows | What it does not do |
 |---|---|---|
 | `sidebar.item` | The `Keep` item, opening `/mesh/ui/secrets` in a frame: secrets of the organization and of the signed-in user by name, scope, class, version, fingerprint, length and status. Organization admins can change the organization key level there. | Never renders a value. |
-| `workspace.settings` | Mesh's settings form for the workspace setting `approvals_via_mesh`. Mesh sends a snapshot of the non-secret workspace settings with every install handshake; Keep reads only `approvals_via_mesh` and applies it per workspace. With the server's Mesh confirmation integration configured, `true` (the default) opens a confirmation card for a request that needs approval. `false`: no Mesh card; the request is approved in Keep's own console, and a deploy approval also gets a Telegram notice when one is configured. An older Mesh that sends no settings preserves the last setting, or the default on a new installation. | Holds no secret value. |
+
+Mesh renders the workspace settings form for `approvals_via_mesh` directly from
+`settings.workspace` without a `workspace.settings` UI slot, and sends a
+snapshot of the non-secret workspace settings with every install handshake.
+Keep reads only `approvals_via_mesh` (no secret value) and applies it per
+workspace: with the server's Mesh confirmation integration configured, `true`
+(the default) opens a confirmation card for a request that needs approval,
+while `false` leaves approval in Keep's own console (with a Telegram notice
+for deploy approvals when configured). An older Mesh that sends no settings
+preserves the last setting, or the default on a new installation.
 
 ## Accounts
 

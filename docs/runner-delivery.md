@@ -1,5 +1,8 @@
 # Runner job delivery
 
+To publish the runner listener for hosts behind NAT, see
+[Public runner ingress](mtls-ingress.md).
+
 The public result retains the runner's closed error class. Audit projects it
 onto its existing closed taxonomy: target-write and health failures become
 `target_error`; provider and unavailable-value failures become `provider_error`;

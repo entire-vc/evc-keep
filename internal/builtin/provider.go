@@ -211,6 +211,24 @@ func (p *Provider) Write(ctx context.Context, ref provider.Ref, v secret.Value) 
 	}
 	defer func() { _ = tx.Rollback(ctx) }() // no-op once committed
 
+	m, err := p.writeTx(ctx, tx, ref, v)
+	if err != nil {
+		return provider.Meta{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return provider.Meta{}, unavailable("commit", err)
+	}
+	p.log.Info("write", "secret_id", loggableID(ref.Path), "version_id", m.Version)
+	return m, nil
+}
+
+// writeTx is the body of Write inside a transaction the caller owns and
+// commits: the shared key-level lock, version allocation, seal and insert all
+// run on tx's one connection. A caller that already holds tx for its own
+// state (TOTPVault) writes through this instead of Write, which would borrow
+// a second pooled connection while the first waits on it. The caller has
+// checked availability and the ref.
+func (p *Provider) writeTx(ctx context.Context, tx pgx.Tx, ref provider.Ref, v secret.Value) (provider.Meta, error) {
 	// The shared side of org's key-level lock, held for the rest of this
 	// transaction — i.e. for the whole read-level-then-persist sequence
 	// below, not only around Seal (see ChangeLevel's doc comment for the
@@ -245,11 +263,6 @@ func (p *Provider) Write(ctx context.Context, ref provider.Ref, v secret.Value) 
 		p.scope.Org, p.scope.Workspace, p.scope.Project, p.scope.User, ref.Path, ref.Path, version, env.KEKID, env.WrappedDEK, env.Ciphertext); err != nil {
 		return provider.Meta{}, unavailable("insert", err)
 	}
-	if err := tx.Commit(ctx); err != nil {
-		return provider.Meta{}, unavailable("commit", err)
-	}
-
-	p.log.Info("write", "secret_id", loggableID(ref.Path), "version_id", versionString(version))
 	return provider.Meta{Version: sref.Version, Length: v.Len()}, nil
 }
 

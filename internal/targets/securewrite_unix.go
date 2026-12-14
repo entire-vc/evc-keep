@@ -398,7 +398,7 @@ func secureCreateAndWrite(parentFD int, base string, mode uint32, uid, gid int64
 	committed = true
 	afterRename(parentFD, base)
 	if err := fsyncFD(parentFD); err != nil {
-		return writeFailed("fsync directory: %v", err)
+		return unconfirmed("fsync directory: %v", err)
 	}
 	return nil
 }

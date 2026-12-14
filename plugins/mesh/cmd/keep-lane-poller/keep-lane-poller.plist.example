@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Install: copy to ~/Library/LaunchAgents/com.example.keep-lane-poller.plist,
+     adjust paths and environment values, then run launchctl load (rollback:
+     launchctl unload). The token lives only in the mode-600 file named below;
+     no value is in this plist. KEEP_POLL_LANES is an example: set it at
+     install to the lanes this host restarts, each also listed in
+     keep-server's KEEP_RESTART_LANES. -->
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.example.keep-lane-poller</string>
+  <key>ProgramArguments</key>
+  <array><string>/usr/local/bin/keep-lane-poller</string></array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>KEEP_URL</key><string>https://keep.example.com</string>
+    <key>KEEP_POLLER_TOKEN_FILE</key><string>/etc/keep-lane-poller/env</string>
+    <key>KEEP_LANE_RESTART_SCRIPT</key><string>/usr/local/bin/restart-lane.sh</string>
+    <key>KEEP_POLL_LANES</key><string>worker</string>
+  </dict>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ThrottleInterval</key><integer>10</integer>
+  <key>StandardErrorPath</key><string>/var/log/keep-lane-poller.log</string>
+  <key>StandardOutPath</key><string>/var/log/keep-lane-poller.log</string>
+</dict>
+</plist>

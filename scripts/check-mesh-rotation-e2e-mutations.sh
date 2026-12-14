@@ -110,4 +110,11 @@ mutate forward-only-revokes TestE2EForwardOnlyTwoRotations $P 't=edit(s, "	if r.
 # actor: the call in runServe and the plugin's option are both needed.
 mutate runserve-actor-check-dropped TestE2ESameActorRefusesStart cmd/keep-server/app/main.go 't=edit(s, "	if err := checkSelfRotateActor(expiryCtx, cfg, opts, pool, local.MeshVault(), logger); err != nil {", "	if err := error(nil); err != nil {")'
 mutate plugin-actor-option-dropped TestE2ESameActorRefusesStart plugins/mesh/cmd/keep-server/main.go 't=edit(s, ", SelfRotateActor: checkSelfRotateActor}", "}")'
+# The actor check runs before the bootstrap seal: a refused start leaves no
+# token for the next start to keep instead of a corrected bootstrap file.
+mutate actor-check-after-seal TestE2ESameActorRefusesStart cmd/keep-server/app/main.go 'chk = "	if err := checkSelfRotateActor(expiryCtx, cfg, opts, pool, local.MeshVault(), logger); err != nil {\n		fmt.Fprintln(os.Stderr, err)\n		return 1\n	}\n"; t=edit(s, chk, ""); t=edit(t, "	var rotators RotatorSource\n", chk + "	var rotators RotatorSource\n")'
+# Agent-key rotation without a token file takes the sealed service token: the
+# core hands the store to the rotators, sealed from the bootstrap file first.
+mutate rotators-without-sealed-store TestE2ESealOnlyProcess cmd/keep-server/app/main.go 't=edit(s, "opts.Rotators(rotatorTokens(svcToken), logger)", "opts.Rotators(nil, logger)")'
+mutate rotators-before-bootstrap TestE2ESealOnlyProcess cmd/keep-server/app/selfrotate.go 't=edit(s, "	if err := bootstrapSvcToken(ctx, store, sr.BootstrapFile, prov.FingerprintKey, logger); err != nil {\n		return nil, err\n	}\n", "")'
 exit $fail

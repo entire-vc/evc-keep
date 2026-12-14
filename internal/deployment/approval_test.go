@@ -45,6 +45,31 @@ func (f fixture) count(t *testing.T, query string, args ...any) int {
 	return n
 }
 
+// ApprovalOrg resolves an approval id to its organization, the one read the
+// console makes before any session, and nothing for an unknown id.
+func TestApprovalOrgResolvesItsOrganization(t *testing.T) {
+	f := newFixture(t)
+	_, out, _ := f.pending(t)
+	if org, err := f.repo.ApprovalOrg(f.ctx, out.ApprovalID); err != nil || org != f.org {
+		t.Fatalf("approval's organization: %v %v", org, err)
+	}
+	if _, err := f.repo.ApprovalOrg(f.ctx, uuid.New()); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("unknown id: %v", err)
+	}
+	if _, err := (*Repo)(nil).ApprovalOrg(f.ctx, out.ApprovalID); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("no repository: %v", err)
+	}
+	if _, err := (&Repo{}).ApprovalOrg(f.ctx, out.ApprovalID); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("no pool: %v", err)
+	}
+	// A failed read is not an unknown id.
+	gone, cancel := context.WithCancel(f.ctx)
+	cancel()
+	if _, err := f.repo.ApprovalOrg(gone, out.ApprovalID); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("failed read: %v", err)
+	}
+}
+
 func TestApprovalShowsWhatWillRun(t *testing.T) {
 	f := newFixture(t)
 	in, out, a := f.pending(t)

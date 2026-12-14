@@ -68,6 +68,16 @@ mutate newkey-aliases     fingerprint.go 'return Key{id: id, b: c}, nil' '_ = c;
 # the shared-secret MAC is keyed and covers its message
 mutate mac-unkeyed        mac.go 'm := hmac.New(sha256.New, key)' 'm := hmac.New(sha256.New, []byte("k")); _ = key'
 mutate mac-ignores-msg    mac.go 'm.Write(msg)' 'm.Write(nil)'
+# TOTP (RFC 6238): window of one step, constant-time comparison over the
+# whole window, no work for a malformed code, RFC 4226 truncation
+mutate totp-window-2           totp.go 'TOTPSkew   = 1' 'TOTPSkew   = 2'
+mutate totp-variable-time      totp.go 'eq := subtle.ConstantTimeCompare(got[:], want)' 'eq := 0; if string(got[:]) == code { eq = 1 }; _ = want'
+mutate totp-early-exit         totp.go 'found |= eq' 'found |= eq; if eq == 1 { break }'
+mutate totp-no-shape-check     totp.go 'if !totpCodeShape(code) || v.Len() < totpMinSeed {' 'if v.Len() < totpMinSeed {'
+mutate totp-wrong-truncation   totp.go 'off := sum[len(sum)-1] & 0x0f' 'off := sum[0] & 0x0f'
+mutate totp-sign-bit-kept      totp.go '& 0x7fffffff' '& 0xffffffff'
+mutate totp-short-seed-accepted totp.go 'if !totpCodeShape(code) || v.Len() < totpMinSeed {' 'if !totpCodeShape(code) {'
+mutate totp-step-branch        totp.go 'step = int64(subtle.ConstantTimeSelect(eq, int(s), int(step)))' 'if eq == 1 { step = s }'
 
 if mutation_apply_only; then
 	:

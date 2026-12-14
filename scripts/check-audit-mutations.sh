@@ -113,7 +113,17 @@ migration=internal/store/migrations/00005_audit.sql
 # any mutation made only to that earlier migration's copy. Point the action-
 # CHECK mutations at whichever migration is currently last to touch it; when
 # a future migration adds another action, this must move again.
-migration_action=internal/store/migrations/00064_mesh_approvals_channel.sql
+migration_action=internal/store/migrations/00089_org_alerts.sql
+# 00080's own Up and Down are exercised by its downgrade test.
+migration_org_membership=internal/store/migrations/00080_org_membership_audit.sql
+# The full migration chain also replaces the actor_via CHECK.
+migration_actor_via=internal/store/migrations/00081_integration_profiles.sql
+# 00079's own Up and Down are exercised by its downgrade test, which stops at 79.
+migration_agent=internal/store/migrations/00079_agent_operator_audit.sql
+migration_oidc=internal/store/migrations/00078_console_oidc.sql
+# 00077's own Up is healed by 00079; its Down is still exercised by its downgrade test.
+migration_totp_journal=internal/store/migrations/00077_console_totp_journal.sql
+migration_approvals_channel=internal/store/migrations/00064_mesh_approvals_channel.sql
 # The downgrade test goes down to version 37, so the Down CHECK it exercises
 # last is 00038's: a mutation of a later migration's Down is healed by it.
 migration_action_down=internal/store/migrations/00038_audit_key_level_requested.sql
@@ -123,6 +133,13 @@ anchor='var buf bytes.Buffer'
 last_action_migration=$(grep -l 'audit_records_action_closed' "$root"/internal/store/migrations/*.sql | sort | tail -1)
 if [ "${last_action_migration#"$root"/}" != "$migration_action" ]; then
 	echo "FAIL migration_action: points at $migration_action but the last migration touching audit_records_action_closed is ${last_action_migration#"$root"/}"
+	exit 1
+fi
+
+# As with action, mutating an older actor_via CHECK is healed by a later Up.
+last_actor_via_migration=$(grep -l 'audit_records_actor_via_closed' "$root"/internal/store/migrations/*.sql | sort | tail -1)
+if [ "${last_actor_via_migration#"$root"/}" != "$migration_actor_via" ]; then
+	echo "FAIL migration_actor_via: points at $migration_actor_via but the last migration touching audit_records_actor_via_closed is ${last_actor_via_migration#"$root"/}"
 	exit 1
 fi
 
@@ -184,7 +201,7 @@ mutate closed-field-validate-not-called internal/audit/journal.go 'if err := r.v
 # 5. The migration's CHECK constraints — one mutant each ("true OR" keeps
 # the DDL valid, so the mutant fails on the property, not on a syntax error).
 mutate check-actor_type         "$migration" 'CHECK (actor_type IN'         'CHECK (true OR actor_type IN' '^TestAuditRecordsRejectFreeTextInClosedColumns$'
-mutate check-actor_via          "$migration" 'CHECK (actor_via IN'          'CHECK (true OR actor_via IN' '^TestAuditRecordsRejectFreeTextInClosedColumns$'
+MUTATION_OCCURRENCE=1 mutate check-actor_via          "$migration_actor_via" 'CHECK (actor_via IN'          'CHECK (true OR actor_via IN' '^TestAuditRecordsRejectFreeTextInClosedColumns$'
 mutate check-policy_decision    "$migration" 'CHECK (policy_decision IN'    'CHECK (true OR policy_decision IN' '^TestAuditRecordsRejectFreeTextInClosedColumns$'
 mutate check-result_status      "$migration" 'CHECK (result_status IN'      'CHECK (true OR result_status IN' '^TestAuditRecordsRejectFreeTextInClosedColumns$'
 mutate check-result_health      "$migration" 'CHECK (result_health IN'      'CHECK (true OR result_health IN' '^TestAuditRecordsRejectFreeTextInClosedColumns$'
@@ -219,11 +236,49 @@ MUTATION_OCCURRENCE=1 mutate action-mesh-token-dropped-up "$migration_action" "'
 MUTATION_OCCURRENCE=1 mutate action-mesh-uninstall-dropped-up "$migration_action" "'mesh.uninstall'," "" '^TestActionRegistryMatchesMigrationCheck$'
 MUTATION_OCCURRENCE=1 mutate action-transfer-imported-dropped-up "$migration_action" "'transfer.imported'," "" '^TestActionRegistryMatchesMigrationCheck$'
 MUTATION_OCCURRENCE=1 mutate action-carrier-discover-dropped-up "$migration_action" "'carrier.discover'," "" '^TestActionRegistryMatchesMigrationCheck$'
-mutate action-mesh-approvals-channel-dropped-up "$migration_action" "'carrier.adopt.result','mesh.approvals_channel'));" "'carrier.adopt.result'));" '^TestActionRegistryMatchesMigrationCheck$'
+MUTATION_OCCURRENCE=1 mutate action-mesh-approvals-channel-dropped-up "$migration_action" "'mesh.approvals_channel'," "" '^TestActionRegistryMatchesMigrationCheck$'
+MUTATION_OCCURRENCE=1 mutate action-carrier-retire-dropped-up "$migration_action" "'carrier.retire'," "" '^TestActionRegistryMatchesMigrationCheck$'
+MUTATION_OCCURRENCE=1 mutate action-session-aal-raised-dropped-up "$migration_action" "'identity.session_aal_raised','identity.recovery_codes_issued'," "'identity.recovery_codes_issued'," '^TestActionRegistryMatchesMigrationCheck$'
+MUTATION_OCCURRENCE=1 mutate action-recovery-codes-issued-dropped-up "$migration_action" "'identity.recovery_codes_issued','identity.recovery_code_used'," "'identity.recovery_code_used'," '^TestActionRegistryMatchesMigrationCheck$'
+MUTATION_OCCURRENCE=1 mutate action-recovery-code-used-dropped-up "$migration_action" "'identity.recovery_code_used'," "" '^TestActionRegistryMatchesMigrationCheck$'
+MUTATION_OCCURRENCE=1 mutate action-require-2fa-changed-dropped-up "$migration_action" "'org.console_require_2fa.changed'," "" '^TestActionRegistryMatchesMigrationCheck$'
+MUTATION_OCCURRENCE=1 mutate action-totp-enrolled-dropped-up "$migration_action" "'identity.totp_enrolled'," "" '^TestActionRegistryMatchesMigrationCheck$'
+MUTATION_OCCURRENCE=1 mutate action-totp-reset-dropped-up "$migration_action" "'identity.totp_enrolled','identity.totp_reset'," "'identity.totp_enrolled'," '^TestActionRegistryMatchesMigrationCheck$'
+MUTATION_OCCURRENCE=1 mutate action-agent-provision-dropped-up "$migration_action" "'agent.provision'," "" '^TestActionRegistryMatchesMigrationCheck$'
+MUTATION_OCCURRENCE=1 mutate action-agent-grant-dropped-up "$migration_action" "'agent.grant'," "" '^TestActionRegistryMatchesMigrationCheck$'
+MUTATION_OCCURRENCE=1 mutate action-agent-revoke-dropped-up "$migration_action" "'agent.grant','agent.revoke'," "'agent.grant'," '^TestActionRegistryMatchesMigrationCheck$'
+# 00079's Up, like 00077's, never revalidates history a later Down kept.
+mutate action-agent-up-validates-history "$migration_agent" "'agent.grant','agent.revoke')) NOT VALID;" "'agent.grant','agent.revoke'));" '^TestProvisionAgentMigration_DowngradeShown$' ./internal/store/...
+# 00079 restores precisely 00078's registry without discarding existing history.
+mutate action-agent-down-loses-previous "$migration_agent" "'org.console_oidc.changed')) NOT VALID;" "'org.console_oidc.changed_removed')) NOT VALID;" '^TestProvisionAgentMigration_DowngradeShown$' ./internal/store/...
+mutate action-agent-down-keeps-new "$migration_agent" "'org.console_oidc.changed')) NOT VALID;" "'org.console_oidc.changed','agent.provision','agent.grant','agent.revoke')) NOT VALID;" '^TestProvisionAgentMigration_DowngradeShown$' ./internal/store/...
+mutate action-agent-down-validates-history "$migration_agent" "'org.console_oidc.changed')) NOT VALID;" "'org.console_oidc.changed'));" '^TestProvisionAgentMigration_DowngradeShown$' ./internal/store/...
+MUTATION_OCCURRENCE=1 mutate action-org-membership-dropped-up "$migration_action" "'org.membership.changed'," "" '^TestActionRegistryMatchesMigrationCheck$'
+MUTATION_OCCURRENCE=1 mutate action-integration-mapping-dropped-up "$migration_action" "'integration.mapping.confirmed'," "" '^TestActionRegistryMatchesMigrationCheck$'
+MUTATION_OCCURRENCE=1 mutate action-integration-connection-revoke-dropped-up "$migration_action" ",'integration.connection.revoked'" "" '^TestActionRegistryMatchesMigrationCheck$'
+MUTATION_OCCURRENCE=1 mutate action-secret-material-issued-dropped-up "$migration_action" ",'secret.material_issued'" "" '^TestActionRegistryMatchesMigrationCheck$'
+MUTATION_OCCURRENCE=1 mutate action-rotation-incident-ack-dropped-up "$migration_action" "'rotation.incident_acknowledged'," "" '^TestActionRegistryMatchesMigrationCheck$'
+MUTATION_OCCURRENCE=1 mutate action-rotation-incident-close-dropped-up "$migration_action" ",'rotation.incident_closed'" "" '^TestActionRegistryMatchesMigrationCheck$'
+# 00080's Up never revalidates history a later Down kept; its Down restores
+# precisely 00079's registry, refuses the new action and keeps its history.
+mutate action-org-membership-up-validates-history "$migration_org_membership" "'org.membership.changed')) NOT VALID;" "'org.membership.changed'));" '^TestOrgMembershipAuditMigration_DowngradeShown$' ./internal/store/...
+mutate action-org-membership-down-loses-previous "$migration_org_membership" "'agent.grant','agent.revoke')) NOT VALID;" "'agent.grant')) NOT VALID;" '^TestOrgMembershipAuditMigration_DowngradeShown$' ./internal/store/...
+mutate action-org-membership-down-keeps-new "$migration_org_membership" "'agent.grant','agent.revoke')) NOT VALID;" "'agent.grant','agent.revoke','org.membership.changed')) NOT VALID;" '^TestOrgMembershipAuditMigration_DowngradeShown$' ./internal/store/...
+mutate action-org-membership-down-validates-history "$migration_org_membership" "'agent.grant','agent.revoke')) NOT VALID;" "'agent.grant','agent.revoke'));" '^TestOrgMembershipAuditMigration_DowngradeShown$' ./internal/store/...
 # 00064's own Down: the restored list keeps the previous actions and drops the
 # new one. Its downgrade test goes down to 59 only, so no older Down heals it.
-mutate action-approvals-channel-down-loses-previous "$migration_action" "'carrier.adopt.policy_decision','carrier.adopt.result')) NOT VALID;" "'carrier.adopt.policy_decision')) NOT VALID;" '^TestMeshApprovalsChannelMigration_DowngradeShown$' ./internal/store/...
-mutate action-approvals-channel-down-keeps-new "$migration_action" "'carrier.adopt.result')) NOT VALID;" "'carrier.adopt.result','mesh.approvals_channel')) NOT VALID;" '^TestMeshApprovalsChannelMigration_DowngradeShown$' ./internal/store/...
+mutate action-approvals-channel-down-loses-previous "$migration_approvals_channel" "'carrier.adopt.policy_decision','carrier.adopt.result')) NOT VALID;" "'carrier.adopt.policy_decision')) NOT VALID;" '^TestMeshApprovalsChannelMigration_DowngradeShown$' ./internal/store/...
+mutate action-approvals-channel-down-keeps-new "$migration_approvals_channel" "'carrier.adopt.result')) NOT VALID;" "'carrier.adopt.result','mesh.approvals_channel')) NOT VALID;" '^TestMeshApprovalsChannelMigration_DowngradeShown$' ./internal/store/...
+# 00077's own Down restores 00076's list exactly: it keeps the approvals
+# channel and carrier.retire and refuses the two console journal actions. Its
+# test starts from a really applied 76 and downgrades to it.
+MUTATION_OCCURRENCE=2 mutate action-totp-journal-down-loses-previous "$migration_totp_journal" "'mesh.approvals_channel'," "" '^TestConsoleTOTPJournalMigration_PreservesAdoption$' ./internal/store/...
+MUTATION_OCCURRENCE=2 mutate action-totp-journal-down-loses-retire "$migration_totp_journal" "'carrier.retire'," "" '^TestConsoleTOTPJournalMigration_PreservesAdoption$' ./internal/store/...
+mutate action-totp-journal-down-keeps-new "$migration_totp_journal" "'org.console_require_2fa.changed')) NOT VALID;" "'org.console_require_2fa.changed','identity.totp_enrolled')) NOT VALID;" '^TestConsoleTOTPJournalMigration_PreservesAdoption$' ./internal/store/...
+MUTATION_OCCURRENCE=1 mutate action-console-oidc-dropped-up "$migration_action" "'org.console_oidc.changed'" "'org.console_oidc.changed_removed'" '^TestActionRegistryMatchesMigrationCheck$'
+# 00078's own Down is exercised by the OIDC downgrade test.
+mutate action-console-oidc-down-loses-previous "$migration_oidc" "'org.console_require_2fa.changed','identity.totp_enrolled','identity.totp_reset')) NOT VALID;" "'org.console_require_2fa.changed','identity.totp_reset')) NOT VALID;" '^TestConsoleOIDCMigration$' ./internal/store/...
+mutate action-console-oidc-down-keeps-new "$migration_oidc" "'identity.totp_reset')) NOT VALID;" "'identity.totp_reset','org.console_oidc.changed')) NOT VALID;" '^TestConsoleOIDCMigration$' ./internal/store/...
 # The import must call the approval check: without the call a bundle holder can
 # fabricate the source's final approval. Only the end-to-end test reaches the
 # call site, so the mutation is run here, where a real database is present.
@@ -303,7 +358,8 @@ mutate check-id "$migration" "CHECK (id ~ " "CHECK (true OR id ~ " '^TestAuditRe
 
 if mutation_apply_only; then
 	:
-elif (cd "$root" && KEEP_DATABASE_URL="$KEEP_DATABASE_URL" go test -timeout 120s -count=1 ./internal/audit/... >/dev/null 2>&1); then
+elif (cd "$root" && KEEP_DATABASE_URL="$KEEP_DATABASE_URL" go test -timeout 120s -count=1 ./internal/audit/... >/dev/null 2>&1 &&
+	go test -timeout 120s -count=1 -run '^(TestProvisionAgentMigration_DowngradeShown|TestOrgMembershipAuditMigration_DowngradeShown)$' ./internal/store/... >/dev/null 2>&1); then
 	echo "ok   baseline: tests green on the real code"
 else
 	echo "FAIL baseline: tests are red on the real code"

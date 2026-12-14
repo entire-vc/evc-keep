@@ -11,7 +11,6 @@ github.com/entire-vc/evc-keep/internal/builtin 7
 github.com/entire-vc/evc-keep/internal/builtin/orgpki 3
 github.com/entire-vc/evc-keep/internal/builtin/sealer 1
 github.com/entire-vc/evc-keep/internal/carriers 37
-github.com/entire-vc/evc-keep/internal/carriers/meshkey 1
 github.com/entire-vc/evc-keep/internal/catalog 35
 github.com/entire-vc/evc-keep/internal/config 1
 github.com/entire-vc/evc-keep/internal/deployment 89

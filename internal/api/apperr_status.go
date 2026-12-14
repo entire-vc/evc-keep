@@ -25,6 +25,8 @@ func httpStatus(class apperr.Class) int {
 		return http.StatusConflict
 	case apperr.ClassPayloadTooLarge:
 		return http.StatusRequestEntityTooLarge
+	case apperr.ClassApprovalRequired:
+		return http.StatusForbidden
 	default:
 		return http.StatusInternalServerError
 	}

@@ -831,7 +831,14 @@ func (f *failingLevels) Lock(ctx context.Context, org string, exclusive bool) (S
 	if err != nil {
 		return nil, nil, err
 	}
-	return &failingLevels{Store: locked, failLevel: f.failLevel, failSet: f.failSet, failActiveList: f.failActiveList}, release, nil
+	return &failingLevels{
+		Store:           locked,
+		failLevel:       f.failLevel,
+		failSet:         f.failSet,
+		failActiveList:  f.failActiveList,
+		failRetiredList: f.failRetiredList,
+		failPurge:       f.failPurge,
+	}, release, nil
 }
 
 // A level change that fails before it reaches Rewrap must still leave a
@@ -934,6 +941,7 @@ func TestPurge_EachFailureStepIsAudited(t *testing.T) {
 	}{
 		{"retired list", failingLevels{failRetiredList: true}, "list_failed"},
 		{"purge", failingLevels{failPurge: true}, "purge_failed"},
+		{"lock", failingLevels{failLock: true}, "lock_failed"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			w, _ := retireAll(t)

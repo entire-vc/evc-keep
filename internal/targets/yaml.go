@@ -93,32 +93,9 @@ func parseYAML(content []byte) (*yaml.Node, error) {
 }
 
 func yamlScalar(doc *yaml.Node, field string) (secret.Value, bool, error) {
-	n := doc.Content[0]
-	for _, key := range strings.Split(field, ".") {
-		if n.Kind != yaml.MappingNode {
-			return secret.Value{}, false, writeFailed("YAML field path is not a mapping")
-		}
-		var hit *yaml.Node
-		for i := 0; i+1 < len(n.Content); i += 2 {
-			if n.Content[i].Value == key {
-				hit = n.Content[i+1]
-			}
-		}
-		if hit == nil {
-			return secret.Value{}, false, nil
-		}
-		n = hit
-	}
-	if n.Kind != yaml.ScalarNode || n.Tag != "!!str" {
-		return secret.Value{}, false, writeFailed("YAML field is not a string scalar")
-	}
-	// YAML 1.1 consumers may resolve these plain strings as booleans. Require
-	// quotes rather than attest a value whose interpretation is ambiguous.
-	if n.Style == 0 {
-		switch strings.ToLower(n.Value) {
-		case "y", "n", "yes", "no", "on", "off":
-			return secret.Value{}, false, writeFailed("ambiguous YAML string scalar")
-		}
+	n, found, err := yamlScalarNode(doc, field)
+	if err != nil || !found {
+		return secret.Value{}, false, err
 	}
 	// Like encoding/json, the YAML decoder owns immutable string copies.
 	// They stay inside this zone and become collectible with the node tree;
@@ -128,27 +105,173 @@ func yamlScalar(doc *yaml.Node, field string) (secret.Value, bool, error) {
 	return secret.New(raw), true, nil
 }
 
-func yamlField(field string) bool {
-	if field == "" || len(field) > 256 {
-		return false
+func yamlScalarNode(doc *yaml.Node, field string) (*yaml.Node, bool, error) {
+	segs, ok := parseYAMLField(field)
+	if !ok {
+		return nil, false, writeFailed("unsupported YAML field")
 	}
-	parts := strings.Split(field, ".")
-	if len(parts) > 16 {
-		return false
-	}
-	for _, p := range parts {
-		if p == "" {
-			return false
+	n := doc.Content[0]
+	for _, seg := range segs {
+		if n.Kind != yaml.MappingNode {
+			return nil, false, writeFailed("YAML field path is not a mapping")
 		}
-		for _, c := range []byte(p) {
-			switch {
-			case c >= 'A' && c <= 'Z', c >= 'a' && c <= 'z', c >= '0' && c <= '9', c == '_', c == '-':
-			default:
-				return false
+		hit := yamlMember(n, seg.key)
+		if hit == nil {
+			return nil, false, nil
+		}
+		if seg.pick {
+			el, err := yamlPick(hit, seg)
+			if err != nil || el == nil {
+				return nil, false, err
 			}
+			hit = el
+		}
+		n = hit
+	}
+	if n.Kind != yaml.ScalarNode || n.Tag != "!!str" {
+		return nil, false, writeFailed("YAML field is not a string scalar")
+	}
+	if !yamlString(n) {
+		return nil, false, writeFailed("ambiguous YAML string scalar")
+	}
+	return n, true, nil
+}
+
+// yamlMember returns the value of key in mapping m, or nil. safeYAML has
+// already refused a mapping with a repeated key.
+func yamlMember(m *yaml.Node, key string) *yaml.Node {
+	for i := 0; i+1 < len(m.Content); i += 2 {
+		if m.Content[i].Value == key {
+			return m.Content[i+1]
+		}
+	}
+	return nil
+}
+
+// yamlPick returns the one element of seq, a sequence of mappings, whose
+// string member seg.matchKey equals seg.matchVal; nil when none does. Like
+// the JSON locator (parseSelectors), more than one match is refused rather
+// than resolved by order. Stricter than it, an element that is not a mapping
+// or a member that is not a string is refused, not skipped: a consumer may
+// read such a list differently. An element without the member is no match.
+// Refusals name no element, member or value.
+func yamlPick(seq *yaml.Node, seg yamlSeg) (*yaml.Node, error) {
+	if seq.Kind != yaml.SequenceNode {
+		return nil, writeFailed("YAML field path is not a sequence")
+	}
+	var hit *yaml.Node
+	matches := 0
+	for _, el := range seq.Content {
+		if el.Kind != yaml.MappingNode {
+			return nil, writeFailed("YAML sequence element is not a mapping")
+		}
+		m := yamlMember(el, seg.matchKey)
+		if m == nil {
+			continue
+		}
+		if !yamlString(m) {
+			return nil, writeFailed("YAML selector member is not a string scalar")
+		}
+		if m.Value == seg.matchVal {
+			if hit == nil {
+				hit = el
+			}
+			matches++
+		}
+	}
+	if matches > 1 {
+		return nil, writeFailed("YAML selector matches more than one element")
+	}
+	return hit, nil
+}
+
+// yamlString reports whether n is a string scalar every YAML consumer reads
+// as a string.
+func yamlString(n *yaml.Node) bool {
+	if n.Kind != yaml.ScalarNode || n.Tag != "!!str" {
+		return false
+	}
+	// YAML 1.1 consumers may resolve these plain strings as booleans. Require
+	// quotes rather than attest a value whose interpretation is ambiguous.
+	if n.Style == 0 {
+		switch strings.ToLower(n.Value) {
+		case "y", "n", "yes", "no", "on", "off":
+			return false
 		}
 	}
 	return true
+}
+
+// yamlSeg is one parsed segment of a yaml-scalar field.
+type yamlSeg struct {
+	key                string
+	pick               bool
+	matchKey, matchVal string
+}
+
+// yamlField reports whether field is a valid yaml-scalar field.
+func yamlField(field string) bool {
+	_, ok := parseYAMLField(field)
+	return ok
+}
+
+// parseYAMLField reads the grammar of runnerproto's yaml-scalar field: 1 to
+// 16 dot-separated segments, at most 256 bytes; a segment is a key of
+// [A-Za-z0-9_-] and optionally one [name=value] selector, name of the same
+// alphabet, value of [A-Za-z0-9_.-] and 1 to 64 bytes. The value may contain
+// dots, so the field is scanned, not split.
+func parseYAMLField(field string) ([]yamlSeg, bool) {
+	if field == "" || len(field) > 256 {
+		return nil, false
+	}
+	var out []yamlSeg
+	i := 0
+	for {
+		var seg yamlSeg
+		seg.key, i = yamlRun(field, i, false)
+		if seg.key == "" {
+			return nil, false
+		}
+		if i < len(field) && field[i] == '[' {
+			seg.matchKey, i = yamlRun(field, i+1, false)
+			if seg.matchKey == "" || i >= len(field) || field[i] != '=' {
+				return nil, false
+			}
+			seg.matchVal, i = yamlRun(field, i+1, true)
+			if seg.matchVal == "" || len(seg.matchVal) > 64 || i >= len(field) || field[i] != ']' {
+				return nil, false
+			}
+			seg.pick = true
+			i++
+		}
+		out = append(out, seg)
+		if len(out) > 16 {
+			return nil, false
+		}
+		if i == len(field) {
+			return out, true
+		}
+		if field[i] != '.' {
+			return nil, false
+		}
+		i++
+	}
+}
+
+// yamlRun returns the longest run of key characters (and dots, if dots)
+// starting at i, and the index after it.
+func yamlRun(s string, i int, dots bool) (string, int) {
+	j := i
+	for ; j < len(s); j++ {
+		c := s[j]
+		switch {
+		case c >= 'A' && c <= 'Z', c >= 'a' && c <= 'z', c >= '0' && c <= '9', c == '_', c == '-':
+		case c == '.' && dots:
+		default:
+			return s[i:j], j
+		}
+	}
+	return s[i:j], j
 }
 
 // safeYAML checks the entire document, not just the selected branch. A

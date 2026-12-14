@@ -64,6 +64,7 @@ type RotateResult struct {
 type rotateRoutes struct {
 	sec       *secretRoutes
 	svc       RotationService
+	runs      *rotation.Runs
 	input     InputService
 	publicURL string
 }
@@ -88,7 +89,12 @@ func (ro *rotateRoutes) authorize(w http.ResponseWriter, r *http.Request) (rotat
 		return rotation.Ref{}, tenancy.SecretRef{}, false
 	}
 	tc := contextFromRequest(r, p)
-	found, err := ro.sec.cat.Meta(r.Context(), p.OrgID, id, reachableScopes(tc))
+	found, err := ro.sec.cat.MetaInOrg(r.Context(), p.OrgID, id)
+	if err != nil {
+		writeAppError(w, err, rid)
+		return rotation.Ref{}, tenancy.SecretRef{}, false
+	}
+	scoped, err := catalog.ScopeContains(r.Context(), ro.sec.ir, p.OrgID, p.Scope, found.Scope)
 	if err != nil {
 		writeAppError(w, err, rid)
 		return rotation.Ref{}, tenancy.SecretRef{}, false
@@ -98,7 +104,7 @@ func (ro *rotateRoutes) authorize(w http.ResponseWriter, r *http.Request) (rotat
 		writeAppError(w, err, rid)
 		return rotation.Ref{}, tenancy.SecretRef{}, false
 	}
-	if !perms[identity.PermRotate] || (p.Scope != "" && p.Scope != found.Scope.String()) {
+	if !perms[identity.PermRotate] || !scoped {
 		writeAppError(w, catalog.NotFoundByID(id), rid)
 		return rotation.Ref{}, tenancy.SecretRef{}, false
 	}
@@ -162,8 +168,7 @@ func (ro *rotateRoutes) issueInput(w http.ResponseWriter, r *http.Request, ref r
 		return
 	}
 	p, _ := identity.FromContext(r.Context())
-	tc := contextFromRequest(r, p)
-	secret, err := ro.sec.cat.Meta(r.Context(), ref.OrgID, ref.SecretID, reachableScopes(tc))
+	secret, err := ro.sec.cat.MetaInOrg(r.Context(), ref.OrgID, ref.SecretID)
 	if err != nil {
 		writeAppError(w, err, rid)
 		return

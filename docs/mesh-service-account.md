@@ -31,6 +31,20 @@ the source is asked on every call, so nothing is cached. A source error is not f
 `ErrUnavailable`). Treat the token as short-lived: rotate the account on a
 schedule.
 
+The agent-key rotation of keep-server (`KEEP_MESH_ROTATE_URL` and
+`KEEP_MESH_ROTATE_BINDINGS` without `KEEP_MESH_ROTATE_TOKEN_FILE`) authenticates
+with this same sealed token: the core hands the plugin a read-only view of the
+store (`app.Options.Rotators` gets a `RotatorTokenSource` that only reads the
+token, nil without a store) and the plugin asks it on every call. This is the production mode; a token file is
+for the stand and the testbed only, since a copy goes stale at the next
+self-rotation. The store is sealed from the bootstrap file before the rotators
+are built, so the first start works; no sealed store, or an empty one, stops
+the start.
+The token goes only to the Mesh it belongs to: before the plugin is called the
+core requires `KEEP_MESH_SELF_ROTATE_URL` (seal-only too) and the same origin
+(scheme, host, port) in `KEEP_MESH_ROTATE_URL`, and refuses the start
+otherwise.
+
 ## Rotating the account itself
 
 `mesh.RotateSelf(ctx, rotator, sink, hook, runID)`. `rotator` is a
@@ -206,7 +220,8 @@ belongs to the self-rotation account: before the rotation starts it calls
 `GET /api/v1/ext/me` with the gate's token and compares `actor_id` with
 `KEEP_MESH_SELF_ROTATE_ACCOUNT_ID`. The start then stops with
 `self-rotation account is the gate's actor` and a log line with
-`error_class=same_actor`; nothing was rotated. If Mesh cannot be asked (no
+`error_class=same_actor`; nothing was rotated and nothing was sealed, so the
+next start seals the corrected bootstrap file. If Mesh cannot be asked (no
 answer, a refused token, an answer without an actor id), the start goes on with
 a warning by class (`mesh self-rotation actor check skipped`): the gate answers
 503 in that state anyway. Neither the token nor the answer is logged. The check

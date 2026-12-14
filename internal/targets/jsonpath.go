@@ -326,7 +326,23 @@ const hexDigits = "0123456789abcdef"
 // substitute a deliberately broken quoter and prove the encode-failure path
 // above stays silent about the value even when this function has a bug.
 var jsonQuoteBytes = func(val []byte) []byte {
-	out := make([]byte, 0, len(val)+2)
+	// Counted before anything is copied, so out is reserved at its exact
+	// final length: an escape that did not fit would make append move to a
+	// bigger array and drop the old one, holding most of the value, unwiped.
+	exact := 2
+	for _, c := range val {
+		switch c {
+		case '"', '\\', '\n', '\r', '\t':
+			exact += 2
+		default:
+			if c < 0x20 {
+				exact += 6
+			} else {
+				exact++
+			}
+		}
+	}
+	out := make([]byte, 0, exact)
 	out = append(out, '"')
 	for _, c := range val {
 		switch {

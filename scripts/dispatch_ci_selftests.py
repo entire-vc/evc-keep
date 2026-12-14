@@ -30,6 +30,7 @@ COMMANDS = (
     ("release_nightly_gate", ("python3", "scripts/test_release_nightly_gate.py"), {}),
     ("quickstart_output_leak", ("python3", "scripts/test_quickstart_output_leak.py"), {}),
     ("public_hygiene_parent", ("python3", "scripts/test_public_hygiene_merged_parent.py"), {}),
+    ("rotation_history", ("python3", "scripts/test_rotation_history_mutations.py"), {}),
 )
 NAMES = tuple(row[0] for row in COMMANDS)
 FULL = frozenset(range(len(COMMANDS)))
@@ -50,12 +51,15 @@ WEIGHTS = {
     "upgrade_rollback_output": 71, "driver_output_leak": 92,
     "release_nightly_gate": 26,  # /usr/bin/time -p: real 25.16s, rounded up.
     "quickstart_output_leak": 2,
+    "rotation_history": 1,
     "public_hygiene_parent": 115,  # local run: 42 scenarios, 114.2 s.
 }
 
 # Only exact test-driver files have a proven one-to-one dependency. Other scripts,
 # helper changes, and all unlisted paths take the complete suite.
 SCRIPT_TEST_MAP = {
+    "scripts/test_rotation_history_mutations.py": {21},
+    "scripts/check-rotation-history-mutations.sh": {21},
     "scripts/test_mutation_shards.py": {0},
     "scripts/test_carriers_mutations.py": {1},
     "scripts/test_intake_baseline_diagnostics.py": {2},
@@ -96,6 +100,7 @@ PRODUCT_MAP = {
     "cmd/keep": {7},
     "internal/identity/token.go": {0},
     "internal/identity/repo.go": {0},
+    "internal/identity/integration.go": {0},
     "internal/identity/middleware.go": {0},
     "internal/identity/rights.go": {0},
     "internal/identity/principal.go": {0},

@@ -24,22 +24,24 @@ const fpOld = "kfp1:k1:ponmlkjihgfedcba"
 // rollback, and what the new key went through.
 type rbFakes struct {
 	*fakes
-	lmu         sync.Mutex
-	log         []string
-	cannot      bool              // CanRollback false: forward-only or adopted
-	canErrs     int               // CanRollback fails this many times before it answers
-	rbDeployErr map[string]error  // rollback layout refused per carrier
-	rbVerifyFP  map[string]string // fingerprint a carrier reports after the rollback layout
-	rbUnhealthy map[string]bool
-	rollbackErr error
-	keyActive   bool
-	current     string
-	rbCalls     int
+	lmu            sync.Mutex
+	log            []string
+	cannot         bool              // CanRollback false: forward-only or adopted
+	canErrs        int               // CanRollback fails this many times before it answers
+	rbDeployErr    map[string]error  // rollback layout refused per carrier
+	rbVerifyFP     map[string]string // fingerprint a carrier reports after the rollback layout
+	rbVerifyErr    map[string]error  // rollback verification error per carrier
+	rbVerifyAbsent map[string]bool   // rollback verification confirms file/selector absent
+	rbUnhealthy    map[string]bool
+	rollbackErr    error
+	keyActive      bool
+	current        string
+	rbCalls        int
 }
 
 func newRB(n int) *rbFakes {
 	return &rbFakes{fakes: newFakes(n), rbDeployErr: map[string]error{}, rbVerifyFP: map[string]string{},
-		rbUnhealthy: map[string]bool{}, keyActive: true, current: "2"}
+		rbVerifyErr: map[string]error{}, rbVerifyAbsent: map[string]bool{}, rbUnhealthy: map[string]bool{}, keyActive: true, current: "2"}
 }
 
 func (r *rbFakes) add(s string) {
@@ -101,6 +103,12 @@ func (r *rbFakes) Deploy(ctx context.Context, ref Ref, id uuid.UUID, c Carrier, 
 func (r *rbFakes) Verify(ctx context.Context, ref Ref, c Carrier, v string) (Report, error) {
 	if IsRollback(ctx) {
 		r.add(fmt.Sprintf("rollback-verify %s %s", v, c.ID))
+		if err := r.rbVerifyErr[c.ID]; err != nil {
+			return Report{}, err
+		}
+		if r.rbVerifyAbsent[c.ID] {
+			return Report{Healthy: true, Absent: true}, nil
+		}
 		fp := fpOld
 		if o, ok := r.rbVerifyFP[c.ID]; ok {
 			fp = o
@@ -247,7 +255,7 @@ func TestRollbackIncidentNamesOnlyTheCarriersThatFailed(t *testing.T) {
 	if _, err := New(x.pool, f.deps()).Rotate(x.ctx, x.ref, Options{Concurrency: 1}); !errors.Is(err, ErrFailed) {
 		t.Fatalf("got %v", err)
 	}
-	if f.count("rollback-verify") != 3 || len(f.incidents) != 1 || strings.Join(f.incidents[0].Carriers, ",") != cid(1) {
+	if f.count("rollback-verify") != 4 || len(f.incidents) != 1 || strings.Join(f.incidents[0].Carriers, ",") != cid(1) {
 		t.Fatalf("incident %+v log %v", f.incidents, f.log)
 	}
 }
@@ -294,7 +302,7 @@ func TestRollbackResumesAfterACrash(t *testing.T) {
 	if !errors.Is(err, ErrFailed) || res.State != StateFailed || res.Class != ClassDeployFailed {
 		t.Fatalf("resume: %+v %v", res, err)
 	}
-	if f.count("rollback-deploy 1") != 4 || f.count("rollback-verify 1") != 3 || f.rbCalls != 1 || f.keyActive {
+	if f.count("rollback-deploy 1") != 4 || f.count("rollback-verify 1") != 4 || f.rbCalls != 1 || f.keyActive {
 		t.Fatalf("after resume: %v active=%v", f.log, f.keyActive)
 	}
 	// a second call replays the finished run and undoes nothing again
@@ -728,4 +736,83 @@ func TestResumeGiveUpInRollingBackOpensTheIncident(t *testing.T) {
 	if err := x.pool.QueryRow(x.ctx, `SELECT incident_opened FROM rotation_runs WHERE id=$1`, id).Scan(&opened); err != nil || !opened {
 		t.Fatalf("incident not recorded on the run: %v %v", opened, err)
 	}
+}
+
+// A carrier whose forward deploy failed after potentially writing the new
+// key must still be rolled back and confirmed back on the old version before
+// RollbackNew revokes the new key.
+func TestRollbackChecksFailedDeployCarrierBeforeEndingNewKey(t *testing.T) {
+	for name, set := range map[string]func(*rbFakes){
+		"still holds new key":               func(f *rbFakes) { f.rbVerifyFP[cid(2)] = fpNew },
+		"rollback deploy err still new key": func(f *rbFakes) { f.rbDeployErr[cid(2)] = errors.New("put back failed"); f.rbVerifyFP[cid(2)] = fpNew },
+		"rollback deploy err verify fails": func(f *rbFakes) {
+			f.rbDeployErr[cid(2)] = errors.New("put back failed")
+			f.rbVerifyErr[cid(2)] = errors.New("unreachable")
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			x, f := newFx(t), newRB(3)
+			f.deployErr[cid(2)] = errors.New("timeout after write")
+			set(f)
+			res, err := New(x.pool, f.deps()).Rotate(x.ctx, x.ref, Options{Concurrency: 1})
+			if !errors.Is(err, ErrFailed) || res.State != StateFailed || res.Class != ClassDeployFailed {
+				t.Fatalf("got %+v %v", res, err)
+			}
+			if f.rbCalls != 0 || !f.keyActive || f.revokes != 0 {
+				t.Fatalf("new key ended before failed-deploy carrier was confirmed rolled back: %v", f.log)
+			}
+			if len(f.incidents) != 1 || f.incidents[0].Class != ClassRollbackUnconfirmed || strings.Join(f.incidents[0].Carriers, ",") != cid(2) {
+				t.Fatalf("incident: %+v", f.incidents)
+			}
+		})
+	}
+	for _, tc := range []struct {
+		name      string
+		deployErr string
+		rbErr     error
+		rbAbsent  bool
+	}{
+		{name: "rollback restores old key", deployErr: "timeout after write"},
+		{name: "broken consumer rollback deploy err confirmed by verify", deployErr: "unhealthy", rbErr: errors.New("unhealthy")},
+		{name: "absent target confirms failed-deploy carrier", deployErr: "selector absent", rbErr: errors.New("selector absent"), rbAbsent: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			x, f := newFx(t), newRB(3)
+			f.deployErr[cid(2)] = errors.New(tc.deployErr)
+			if tc.rbErr != nil {
+				f.rbDeployErr[cid(2)] = tc.rbErr
+			}
+			if tc.rbAbsent {
+				f.rbVerifyAbsent[cid(2)] = true
+			}
+			res, err := New(x.pool, f.deps()).Rotate(x.ctx, x.ref, Options{Concurrency: 1})
+			if !errors.Is(err, ErrFailed) || res.State != StateFailed || res.Class != ClassDeployFailed {
+				t.Fatalf("got %+v %v", res, err)
+			}
+			if f.count("rollback-verify 1 "+cid(2)) != 1 {
+				t.Fatalf("failed-deploy carrier was not verified during rollback: %v", f.log)
+			}
+			if f.rbCalls != 1 || f.keyActive {
+				t.Fatalf("new key not revoked after failed-deploy carrier confirmed back on old version: %v active=%v", f.log, f.keyActive)
+			}
+			if len(f.incidents) != 1 || f.incidents[0].Class != ClassDeployFailed {
+				t.Fatalf("unexpected incident: %+v", f.incidents)
+			}
+		})
+	}
+	t.Run("ok carrier cannot pass rollback as absent", func(t *testing.T) {
+		x, f := newFx(t), newRB(3)
+		f.deployErr[cid(3)] = errors.New("timeout after write")
+		f.rbVerifyAbsent[cid(1)] = true
+		res, err := New(x.pool, f.deps()).Rotate(x.ctx, x.ref, Options{Concurrency: 1})
+		if !errors.Is(err, ErrFailed) || res.State != StateFailed || res.Class != ClassDeployFailed {
+			t.Fatalf("got %+v %v", res, err)
+		}
+		if f.rbCalls != 0 || !f.keyActive || f.revokes != 0 {
+			t.Fatalf("new key ended when forward-ok carrier read absent on rollback: %v", f.log)
+		}
+		if len(f.incidents) != 1 || f.incidents[0].Class != ClassRollbackUnconfirmed || strings.Join(f.incidents[0].Carriers, ",") != cid(1) {
+			t.Fatalf("incident: %+v", f.incidents)
+		}
+	})
 }

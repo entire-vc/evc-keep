@@ -7,12 +7,15 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/entire-vc/evc-keep/internal/audit"
 	"github.com/entire-vc/evc-keep/internal/testutil/canary"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 // A failed carrier leaves the run failed: the report names no version and no
@@ -365,6 +368,75 @@ func TestServiceReportSettlesOnlyWithTheIncident(t *testing.T) {
 	}
 	if !rep.Failed || !rep.IncidentOpened || rep.Settling || rep.Class != ClassDeployFailed {
 		t.Fatalf("the final failure carries its incident: %+v", rep)
+	}
+}
+
+type reportStepsTracer struct{ beforeSteps func() }
+
+func (tr reportStepsTracer) TraceQueryStart(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
+	if strings.Contains(data.SQL, "FROM rotation_steps") {
+		tr.beforeSteps()
+	}
+	return ctx
+}
+
+func (reportStepsTracer) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
+
+func TestServiceReportReadsIncidentAndLeaseFromSameRowVersion(t *testing.T) {
+	x, f := newFx(t), newFakes(2)
+	f.deployErr[cid(1)] = errors.New("write failed")
+	workerEngine := New(x.pool, f.deps())
+	worker := NewService(workerEngine).WithJournal(audit.NewJournal(x.pool))
+	reachedIncident, finishIncident := make(chan struct{}), make(chan struct{})
+	release := sync.OnceFunc(func() { close(finishIncident) })
+	defer func() {
+		release()
+		worker.Wait()
+	}()
+	workerEngine.afterFence = func(kind string) {
+		if kind == "incident" {
+			close(reachedIncident)
+			<-finishIncident
+		}
+	}
+	id, err := startPlain(worker, x.ctx, x.ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-reachedIncident:
+	case <-time.After(30 * time.Second):
+		t.Fatal("the worker never reached its incident")
+	}
+
+	cfg := x.pool.Config()
+	cfg.ConnConfig.Tracer = reportStepsTracer{beforeSteps: func() {
+		// Report has read the failed run. Let the worker commit its incident
+		// and release its lease before Report can issue any further reads.
+		release()
+		worker.Wait()
+	}}
+	readerPool, err := pgxpool.NewWithConfig(x.ctx, cfg)
+	if err != nil {
+		t.Fatal("open report reader pool")
+	}
+	defer readerPool.Close()
+	reader := NewService(New(readerPool, f.deps()))
+	mid, err := reader.Report(x.ctx, x.ref, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !mid.Failed || mid.IncidentOpened || !mid.Settling {
+		t.Fatalf("the report must use the live lease from the row it read: failed=%v incident_opened=%v settling=%v",
+			mid.Failed, mid.IncidentOpened, mid.Settling)
+	}
+	final, err := reader.Report(x.ctx, x.ref, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !final.Failed || !final.IncidentOpened || final.Settling {
+		t.Fatalf("the next report must see the recorded incident: failed=%v incident_opened=%v settling=%v",
+			final.Failed, final.IncidentOpened, final.Settling)
 	}
 }
 

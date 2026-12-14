@@ -72,10 +72,17 @@ expect connect-fault-is-a-mutant test '--- FAIL: TestOpenRefusesUnsafeQueryExecM
 mutation_connect_faults_are_mutants=0
 expect product-deadlock test '--- FAIL: TestChangeLevel
 context deadline exceeded'
+expect disk-full infrastructure 'write /tmp/go-build123/b001/api.test: no space left on device'
+# Disk-full reports only the fixed signature name and count; never paths or surrounding text.
+printf '%s\n' 'write /tmp/go-build-secret-canary/api.test: no space left on device' >"$work/output"
+mutation_infrastructure_failed "$work/output" >"$work/diagnostic" || { echo "FAIL disk-full-detail: fault not reported"; exit 1; }
+grep -q -x 'FAIL mutation infrastructure detail: disk_full count=1' "$work/diagnostic" || { echo "FAIL disk-full-detail: detail not printed"; exit 1; }
+! grep -q -e 'secret-canary' -e 'api.test' -e 'no space left' "$work/diagnostic" || { echo "FAIL disk-full-detail: raw text reached the log"; exit 1; }
+echo "ok   disk-full-detail"
 
 # CI free-text variables that quote a signature must not reach a child that
-# inherits the job environment (MR !170: the MR description tripped the
-# classifier). The child echoes them; a real signature line must still fail.
+# inherits the job environment (e.g. an MR description quoting an error line).
+# The child echoes them; a real signature line must still fail.
 for ci_var in CI_MERGE_REQUEST_DESCRIPTION CI_MERGE_REQUEST_TITLE CI_COMMIT_MESSAGE CI_COMMIT_DESCRIPTION CI_COMMIT_TITLE; do
 	(
 		export "$ci_var=database operation deadline exceeded; panic: test timed out"

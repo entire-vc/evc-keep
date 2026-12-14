@@ -3,6 +3,7 @@
 package loop
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -16,7 +17,10 @@ import (
 	"math/big"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -29,9 +33,15 @@ import (
 // certificate from the test CA and serves what handler gives it.
 func mtlsServer(t *testing.T, handler http.HandlerFunc) (*httptest.Server, runner.Credential, *x509.CertPool) {
 	t.Helper()
+	srv, cred, pool, _ := mtlsServerWithIssuer(t, handler)
+	return srv, cred, pool
+}
+
+func mtlsServerWithIssuer(t *testing.T, handler http.HandlerFunc) (*httptest.Server, runner.Credential, *x509.CertPool, func(int64, time.Time, any, string) ([]byte, error)) {
+	t.Helper()
 	caPub, caPriv, _ := ed25519.GenerateKey(rand.Reader)
 	caTmpl := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "ca"}, NotBefore: time.Now().Add(-time.Hour),
-		NotAfter: time.Now().Add(time.Hour), IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign}
+		NotAfter: time.Now().Add(60 * 24 * time.Hour), IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign}
 	caDER, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, caPub, caPriv)
 	if err != nil {
 		t.Fatal(err)
@@ -40,9 +50,15 @@ func mtlsServer(t *testing.T, handler http.HandlerFunc) (*httptest.Server, runne
 	pool := x509.NewCertPool()
 	pool.AddCert(ca)
 	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
-	tmpl := &x509.Certificate{SerialNumber: big.NewInt(2), Subject: pkix.Name{CommonName: "runner-1"}, NotBefore: time.Now().Add(-time.Hour),
-		NotAfter: time.Now().Add(time.Hour), ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}}
-	der, err := x509.CreateCertificate(rand.Reader, tmpl, ca, pub, caPriv)
+	issue := func(serial int64, expiry time.Time, key any, id string) ([]byte, error) {
+		tmpl := &x509.Certificate{
+			SerialNumber: big.NewInt(serial), Subject: pkix.Name{CommonName: id, Organization: []string{"test-org"}},
+			DNSNames: []string{"runner.example.test"}, NotBefore: time.Now().Add(-time.Hour),
+			NotAfter: expiry, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+		}
+		return x509.CreateCertificate(rand.Reader, tmpl, ca, key, caPriv)
+	}
+	der, err := issue(2, time.Now().Add(time.Hour), pub, "runner-1")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -52,7 +68,7 @@ func mtlsServer(t *testing.T, handler http.HandlerFunc) (*httptest.Server, runne
 	t.Cleanup(srv.Close)
 	serverPool := x509.NewCertPool()
 	serverPool.AddCert(srv.Certificate())
-	return srv, runner.Credential{Key: priv, CertDER: der, CACertDER: caDER}, serverPool
+	return srv, runner.Credential{Key: priv, CertDER: der, CACertDER: caDER, SignKeyID: "test-signing", SignPubKey: pub, Host: "runner.example.test"}, serverPool, issue
 }
 
 func TestHTTPTransportRoutesAndBodies(t *testing.T) {
@@ -208,5 +224,107 @@ func TestHTTPTransportValueBodyLimit(t *testing.T) {
 				t.Fatalf("err = %v, sealed = %d", err, len(env.Sealed))
 			}
 		})
+	}
+}
+
+func TestRunnerRenewBeforePoll(t *testing.T) {
+	t.Run("success", func(t *testing.T) { testRenewBeforePoll(t, "runner-1", false) })
+	t.Run("foreign certificate", func(t *testing.T) { testRenewBeforePoll(t, "other-runner", false) })
+	t.Run("retry certificate save", func(t *testing.T) { testRenewBeforePoll(t, "runner-1", true) })
+}
+
+func testRenewBeforePoll(t *testing.T, issuedID string, failSave bool) {
+	t.Helper()
+	var renews, polls atomic.Int32
+	var issue func(int64, time.Time, any, string) ([]byte, error)
+	ready := make(chan struct{})
+	srv, cred, pool, issuer := mtlsServerWithIssuer(t, func(w http.ResponseWriter, req *http.Request) {
+		serial := req.TLS.PeerCertificates[0].SerialNumber.Int64()
+		switch req.URL.Path {
+		case "/runners/renew":
+			renews.Add(1)
+			var body struct {
+				CSR []byte `json:"csr"`
+			}
+			if err := decodeClosed(req.Body, 4096, &body); err != nil {
+				t.Error("invalid renewal request")
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			csr, err := x509.ParseCertificateRequest(body.CSR)
+			if req.Method != http.MethodPost || serial != 2 || err != nil || csr.CheckSignature() != nil {
+				t.Error("renewal must present the previous certificate and a signed CSR")
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			<-ready
+			der, err := issue(3, time.Now().Add(30*24*time.Hour), csr.PublicKey, issuedID)
+			if err != nil {
+				t.Error("sign test renewal")
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"runner_id": "runner-1", "certificate": der})
+		case "/runners/jobs/next":
+			polls.Add(1)
+			if serial != 3 {
+				t.Error("poll did not present the renewed certificate")
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+	issue = issuer
+	close(ready)
+	dir := t.TempDir()
+	if err := runner.Save(dir, cred); err != nil {
+		t.Fatal("save initial runner credential")
+	}
+	tr, err := NewRenewingHTTPTransport(srv.URL, cred, pool, dir)
+	if err != nil {
+		t.Fatal("build renewing transport")
+	}
+	if issuedID != "runner-1" {
+		if _, err := tr.NextJob(t.Context()); !errors.Is(err, ErrTransport) {
+			t.Fatal("accepted a renewal certificate for a different runner")
+		}
+		saved, err := runner.Load(dir)
+		if err != nil || !bytes.Equal(saved.CertDER, cred.CertDER) || renews.Load() != 1 || polls.Load() != 0 {
+			t.Fatal("invalid renewal changed the saved credential or allowed a poll")
+		}
+		return
+	}
+	if failSave {
+		moved := filepath.Join(t.TempDir(), "credential")
+		if err := os.Rename(dir, moved); err != nil {
+			t.Fatal("move credential directory")
+		}
+		_, pollErr := tr.NextJob(t.Context())
+		if err := os.Rename(moved, dir); err != nil {
+			t.Fatal("restore credential directory")
+		}
+		if !errors.Is(pollErr, ErrTransport) || renews.Load() != 1 || polls.Load() != 0 {
+			t.Fatal("failed certificate save allowed a poll")
+		}
+	}
+	for i := 0; i < 2; i++ {
+		if job, err := tr.NextJob(t.Context()); job != nil || err != nil {
+			t.Fatalf("poll %d did not return an empty queue: %v", i+1, err)
+		}
+	}
+	saved, err := runner.Load(dir)
+	if err != nil {
+		t.Fatal("load persisted credential after renewal")
+	}
+	cert, err := x509.ParseCertificate(saved.CertDER)
+	if err != nil || cert.SerialNumber.Int64() != 3 ||
+		!saved.Key.Equal(cred.Key) || saved.SignKeyID != cred.SignKeyID {
+		t.Error("renewal did not persist the new certificate with the original keys")
+	}
+	if renews.Load() != 1 || polls.Load() != 2 {
+		t.Error("expected one renewal and two authenticated polls")
 	}
 }

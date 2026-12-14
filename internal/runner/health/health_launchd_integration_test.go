@@ -30,7 +30,7 @@ func TestLaunchdRealRestartAndHealthcheck(t *testing.T) {
 	}
 
 	uid := os.Getuid()
-	label := fmt.Sprintf("com.entire.keep-healthtest-%d-%d", os.Getpid(), time.Now().UnixNano())
+	label := fmt.Sprintf("com.example.keep-healthtest-%d-%d", os.Getpid(), time.Now().UnixNano())
 	domainTarget := "user/" + strconv.Itoa(uid) + "/" + label
 
 	plist := fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>

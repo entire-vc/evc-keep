@@ -147,6 +147,8 @@ func run(ctx context.Context, pl Plan, v secret.Value, p runnerproto.HostPolicy,
 	enforced := d.Iso != nil && d.Iso.Enforces(pl.Mode)
 	switch {
 	case enforced:
+	case pl.versionPair:
+		return Outcome{}, runnerproto.ErrClassPolicyDenied, errors.New("host cannot isolate a version pair")
 	case pl.Mode == execpolicy.NetAllowlist:
 		// A pinned network cannot be promised without the OS enforcing it,
 		// whatever the administrator accepted for network none.
@@ -175,11 +177,15 @@ func run(ctx context.Context, pl Plan, v secret.Value, p runnerproto.HostPolicy,
 	if max <= 0 {
 		max = defaultMaxOutput
 	}
-	sc := newScrubber(v)
-	defer sc.Wipe()
-	keep := max + sc.maxNeedle()
+	var sc *scrubber
+	var keep int
 	var stdout, stderr capWriter
-	stdout.limit, stderr.limit = keep, keep
+	if !pl.versionPair {
+		sc = newScrubber(v)
+		defer sc.Wipe()
+		keep = max + sc.maxNeedle()
+		stdout.limit, stderr.limit = keep, keep
+	}
 
 	var wrap []string
 	var cleanup func()
@@ -225,7 +231,11 @@ func run(ctx context.Context, pl Plan, v secret.Value, p runnerproto.HostPolicy,
 	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...) //nolint:gosec // G204: argv[0] is the isolator's tool or pl.Bin, the policy-checked real path
 	cmd.Dir = home
 	cmd.Stdin = nil
-	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	// A pair consumer can print either constituent in any representation.
+	// Keep only the exit status and leave both output streams at os.DevNull.
+	if sc != nil {
+		cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	}
 	path := d.Path
 	if path == "" {
 		path = defaultPath
@@ -244,25 +254,28 @@ func run(ctx context.Context, pl Plan, v secret.Value, p runnerproto.HostPolicy,
 			return Outcome{}, runnerproto.ErrClassPolicyDenied, err
 		}
 	}
-	if err := cmd.Start(); err != nil {
-		return Outcome{}, runnerproto.ErrClassInternal, fmt.Errorf("start: %w", err)
+	startErr := cmd.Start()
+	cmd.Env = nil
+	if startErr != nil {
+		return Outcome{}, runnerproto.ErrClassInternal, fmt.Errorf("start: %w", startErr)
 	}
 	werr := cmd.Wait()
 	// Whatever the child left running holds the value in its environment:
 	// the group first, then, for what left the group, every process of the
 	// child's account.
 	killGroup(cmd)
-	cmd.Env = nil
 	homeErr := errors.Join(sweepAccount(d.ChildUID), removeChildDir(home))
 	homeGone = true // reported below, not by the early-exit defer
 
 	res := Outcome{ExitCode: cmd.ProcessState.ExitCode()}
-	var truncOut, truncErr bool
-	res.Stdout, truncOut = sc.Scrub(stdout.buf.Bytes(), stdout.total > keep, max)
-	res.Stderr, truncErr = sc.Scrub(stderr.buf.Bytes(), stderr.total > keep, max)
-	clear(stdout.buf.Bytes())
-	clear(stderr.buf.Bytes())
-	res.Truncated = truncOut || truncErr
+	if sc != nil {
+		var truncOut, truncErr bool
+		res.Stdout, truncOut = sc.Scrub(stdout.buf.Bytes(), stdout.total > keep, max)
+		res.Stderr, truncErr = sc.Scrub(stderr.buf.Bytes(), stderr.total > keep, max)
+		clear(stdout.buf.Bytes())
+		clear(stderr.buf.Bytes())
+		res.Truncated = truncOut || truncErr
+	}
 	if ctx.Err() != nil {
 		return res, runnerproto.ErrClassInternal, fmt.Errorf("run: %w", ctx.Err())
 	}

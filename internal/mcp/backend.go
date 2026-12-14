@@ -45,10 +45,11 @@ type transportError struct{ kind string }
 func (e *transportError) Error() string { return e.kind }
 
 type backend struct {
-	base  string
-	org   string
-	token string
-	http  *http.Client
+	base   string
+	origin string
+	org    string
+	token  string
+	http   *http.Client
 }
 
 func newBackend(cfg Config) (*backend, error) {
@@ -69,7 +70,8 @@ func newBackend(cfg Config) (*backend, error) {
 	cc := *c
 	// The bearer token goes only to the host named in BaseURL.
 	cc.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	return &backend{base: strings.TrimRight(cfg.BaseURL, "/"), org: cfg.Org, token: cfg.Token, http: &cc}, nil
+	origin := (&url.URL{Scheme: u.Scheme, Host: u.Host}).String()
+	return &backend{base: strings.TrimRight(cfg.BaseURL, "/"), origin: origin, org: cfg.Org, token: cfg.Token, http: &cc}, nil
 }
 
 func isLoopback(host string) bool {
@@ -83,17 +85,22 @@ func isLoopback(host string) bool {
 // do sends one request and returns the status and raw body of a success, or
 // an *apiError / *transportError.
 func (b *backend) do(ctx context.Context, method, path string, body any) (int, []byte, error) {
+	status, raw, _, err := b.doWithHeaders(ctx, method, path, body)
+	return status, raw, err
+}
+
+func (b *backend) doWithHeaders(ctx context.Context, method, path string, body any) (int, []byte, http.Header, error) {
 	var rd io.Reader
 	if body != nil {
 		raw, err := json.Marshal(body)
 		if err != nil {
-			return 0, nil, &transportError{"request could not be built"}
+			return 0, nil, nil, &transportError{"request could not be built"}
 		}
 		rd = bytes.NewReader(raw)
 	}
 	req, err := http.NewRequestWithContext(ctx, method, b.base+path, rd)
 	if err != nil {
-		return 0, nil, &transportError{"request could not be built"}
+		return 0, nil, nil, &transportError{"request could not be built"}
 	}
 	req.Header.Set("Authorization", "Bearer "+b.token)
 	req.Header.Set("Accept", "application/json")
@@ -104,27 +111,27 @@ func (b *backend) do(ctx context.Context, method, path string, body any) (int, [
 	if err != nil {
 		var ne net.Error
 		if errors.As(err, &ne) && ne.Timeout() {
-			return 0, nil, &transportError{"timeout"}
+			return 0, nil, nil, &transportError{"timeout"}
 		}
-		return 0, nil, &transportError{"server unreachable"}
+		return 0, nil, nil, &transportError{"server unreachable"}
 	}
 	defer func() { _ = resp.Body.Close() }()
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
 	if err != nil || len(raw) > maxResponseBytes {
-		return 0, nil, &transportError{"response unreadable"}
+		return 0, nil, nil, &transportError{"response unreadable"}
 	}
 	if resp.StatusCode >= http.StatusBadRequest {
 		var ae apiError
 		if decodeStrict(raw, &ae) != nil {
-			return 0, nil, &transportError{"server answered with an unreadable error"}
+			return 0, nil, nil, &transportError{"server answered with an unreadable error"}
 		}
 		ae.Status = resp.StatusCode
-		return 0, nil, &ae
+		return 0, nil, resp.Header, &ae
 	}
 	if resp.StatusCode >= 300 {
-		return 0, nil, &transportError{"unexpected redirect"}
+		return 0, nil, nil, &transportError{"unexpected redirect"}
 	}
-	return resp.StatusCode, raw, nil
+	return resp.StatusCode, raw, resp.Header, nil
 }
 
 func (b *backend) orgPath(rest string) string { return "/orgs/" + url.PathEscape(b.org) + rest }

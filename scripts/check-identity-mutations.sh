@@ -93,6 +93,25 @@ mutate() {
 	fi
 }
 
+# OIDC sessions retain the verified provider/user binding, start at AAL1,
+# and honor the host's token-form policy independently of federation.
+mutate console-token-policy-ignored session.go \
+	'AND (NOT $10 OR console_token_login)' 'AND (NOT $10 OR console_token_login OR $10)'
+mutate oidc-session-opens-aal2 session_oidc.go \
+	"SELECT \$1,o.id,'u',u.id,\$4,\$5,\$6,1,'oidc'" "SELECT \$1,o.id,'u',u.id,\$4,\$5,\$6,2,'oidc'"
+mutate oidc-session-ignores-disabled-on-open session_oidc.go \
+	'AND o.console_oidc_enabled AND o.console_oidc_issuer=$7' 'AND (o.console_oidc_enabled OR true) AND o.console_oidc_issuer=$7'
+mutate oidc-session-ignores-issuer-on-open session_oidc.go \
+	'AND o.console_oidc_issuer=$7' 'AND (o.console_oidc_issuer=$7 OR $7=$7)'
+mutate oidc-session-ignores-subject-on-open session_oidc.go \
+	"AND u.status='active' AND u.external_ref=\$10" "AND u.status='active' AND (u.external_ref=\$10 OR \$10=\$10)"
+mutate oidc-session-ignores-disabled-on-lookup session.go \
+	"OR (s.auth_method='oidc' AND s.kind='u' AND o.console_oidc_enabled" "OR (s.auth_method='oidc' AND s.kind='u' AND (o.console_oidc_enabled OR true)"
+mutate oidc-session-ignores-provider-on-lookup session.go \
+	'AND s.oidc_issuer=o.console_oidc_issuer' 'AND (s.oidc_issuer=o.console_oidc_issuer OR true)'
+mutate oidc-session-ignores-subject-on-lookup session.go \
+	'AND u.external_ref=s.oidc_subject_ref' 'AND (u.external_ref=s.oidc_subject_ref OR true)'
+
 # AC red run (1): a token is stored as its own bytes instead
 # of SHA-256(token) — the leak test (TestTokenNeverStoredPlaintext) and the
 # canary lifecycle test must catch a plaintext-shaped tokens.token_hash.
@@ -327,6 +346,95 @@ mutate authenticate-echoes-presented-token repo.go \
 mutate wirejson-drops-scope repo.go \
 	'Scope:     r.Scope,' \
 	'Scope:     "",'
+
+# Console second factor: session level, recovery codes, 2FA setting, enrollment window.
+mutate raise-keeps-old-handle session.go \
+	'if err = closeSessionTx(ctx, tx, oldHash[:], s.Principal.OrgID); err != nil {' \
+	'if err = error(nil); err != nil {'
+mutate raise-close-deletes-nothing session.go \
+	'DELETE FROM console_sessions WHERE id_hash=$1 AND org_id=$2' \
+	'SELECT 1 FROM console_sessions WHERE id_hash=$1 AND org_id=$2'
+mutate raise-keeps-csrf session.go \
+	's.CSRF = lower(b32.EncodeToString(csrf))' \
+	'_ = csrf'
+mutate raise-csrf-not-random session.go \
+	's.CSRF = lower(b32.EncodeToString(csrf))' \
+	's.CSRF = lower(b32.EncodeToString(make([]byte, tokenBytes)))'
+mutate raise-handle-not-random session.go \
+	'newHandle = sessionPrefix + lower(b32.EncodeToString(raw))' \
+	'newHandle = sessionPrefix + lower(b32.EncodeToString(make([]byte, tokenBytes)))'
+mutate raise-returns-aal1 session.go \
+	's.AAL = AAL2' \
+	's.AAL = AAL1'
+mutate raise-stores-aal1 session.go \
+	'tokenHash, s.CSRF, now, expires, AAL2)' \
+	'tokenHash, s.CSRF, now, expires, AAL1)'
+mutate open-session-returns-aal2 session.go \
+	'AAL: AAL1, binding: idHash' \
+	'AAL: AAL2, binding: idHash'
+mutate open-session-stores-aal2 session.go \
+	'now.Add(SessionTTL), AAL1, consolePolicy)' \
+	'now.Add(SessionTTL), AAL2, consolePolicy)'
+mutate raise-extends-expiry session.go \
+	'tokenHash, s.CSRF, now, expires, AAL2)' \
+	'tokenHash, s.CSRF, now, now.Add(SessionTTL), AAL2)'
+mutate raise-any-method session.go \
+	'if method != MethodTOTP && method != MethodRecovery {' \
+	'if false {'
+mutate raise-no-journal session.go \
+	'rec, err := r.journal.AppendTx(ctx, tx, principalRecord(ctx, s.Principal, audit.ActionSessionAALRaised, audit.StatusOK,' \
+	'rec, err := audit.Record{}, error(nil); _ = fmt.Sprint(principalRecord(ctx, s.Principal, audit.ActionSessionAALRaised, audit.StatusOK,'
+mutate raise-error-echoes-method session.go \
+	'return "", Session{}, ErrInvalidMethod' \
+	'return "", Session{}, fmt.Errorf("%w: %s", ErrInvalidMethod, method)'
+mutate raise-error-echoes-handle session.go \
+	'if s, err = r.LookupSession(ctx, handle); err != nil {' \
+	'if s, err = r.LookupSession(ctx, handle); err != nil { err = fmt.Errorf("%w: %s", err, handle)'
+mutate recovery-journal-carries-code recovery.go \
+	'principalRecord(ctx, p, audit.ActionRecoveryCodeUsed, status, "")' \
+	'principalRecord(ctx, p, audit.ActionRecoveryCodeUsed, status, code)'
+mutate recovery-code-reusable recovery.go \
+	'AND code_hash=$3 AND used_at IS NULL' \
+	'AND code_hash=$3'
+mutate recovery-use-never-marks recovery.go \
+	'SET used_at=now()' \
+	'SET used_at=used_at'
+mutate recovery-code-stored-plaintext recovery.go \
+	'return sum[:]' \
+	'_ = sum; return []byte(normalized + normalized)'
+mutate recovery-any-user recovery.go \
+	'WHERE org_id=$1 AND user_id=$2 AND code_hash=$3' \
+	'WHERE org_id=$1 AND ($2::uuid = $2 OR user_id=$2) AND code_hash=$3'
+mutate recovery-issue-unserialized recovery.go \
+	'SELECT 1 FROM users WHERE id=$1 AND org_id=$2 FOR NO KEY UPDATE' \
+	'SELECT 1 FROM users WHERE id=$1 AND org_id=$2'
+mutate recovery-reissue-keeps-old recovery.go \
+	'DELETE FROM recovery_codes WHERE org_id=$1 AND user_id=$2' \
+	'DELETE FROM recovery_codes WHERE org_id=$1 AND user_id=$2 AND false'
+mutate recovery-codes-format-leaks recovery.go \
+	'{ _, _ = io.WriteString(f, c.redacted()) }' \
+	'{ _, _ = io.WriteString(f, strings.Join(RevealRecoveryCodes(c), ",")) }'
+mutate recovery-codes-string-leaks recovery.go \
+	'func (c RecoveryCodes) String() string             { return c.redacted() }' \
+	'func (c RecoveryCodes) String() string { return strings.Join(RevealRecoveryCodes(c), ",") }'
+mutate recovery-codes-logvalue-leaks recovery.go \
+	'{ return slog.StringValue(c.redacted()) }' \
+	'{ return slog.StringValue(strings.Join(RevealRecoveryCodes(c), ",")) }'
+mutate recovery-codes-marshaljson-leaks recovery.go \
+	'func (RecoveryCodes) MarshalJSON() ([]byte, error) { return []byte(`"` + redacted + `"`), nil }' \
+	'func (c RecoveryCodes) MarshalJSON() ([]byte, error) { return []byte(`"` + strings.Join(RevealRecoveryCodes(c), ",") + `"`), nil }'
+mutate recovery-codes-marshaltext-leaks recovery.go \
+	'func (RecoveryCodes) MarshalText() ([]byte, error) { return []byte(redacted), nil }' \
+	'func (c RecoveryCodes) MarshalText() ([]byte, error) { return []byte(strings.Join(RevealRecoveryCodes(c), ",")), nil }'
+mutate require2fa-set-ignored console2fa.go \
+	'UPDATE organizations SET console_require_2fa=$2 WHERE id=$1' \
+	'UPDATE organizations SET console_require_2fa=$2 WHERE id=$1 AND false'
+mutate enroll-window-ignores-expiry console2fa.go \
+	'AND expires_at > $3)' \
+	'AND (expires_at > $3 OR true))'
+mutate enroll-window-close-noop console2fa.go \
+	'DELETE FROM console_enroll_windows WHERE org_id=$1 AND user_id=$2' \
+	'DELETE FROM console_enroll_windows WHERE org_id=$1 AND user_id=$2 AND false'
 
 # shellcheck disable=SC2086
 if mutation_apply_only; then

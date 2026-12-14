@@ -3,8 +3,8 @@ package mesh_test
 // End-to-end rotation of a Mesh agent key: the real engine and adapters
 // (internal/rotation), the real Mesh plugin over the in-process Mesh stub, a
 // real PostgreSQL (KEEP_DATABASE_URL), and four carriers that are tmp files
-// described by meshkey and read back by targets.VerifyCarrier. Only Mesh
-// itself and the layout writer are stand-ins. The stub holds fake keys.
+// read back by targets.Observe. Only Mesh itself and the layout writer are
+// stand-ins. The stub holds fake keys.
 
 import (
 	"bytes"
@@ -27,7 +27,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/entire-vc/evc-keep/internal/carriers/meshkey"
 	"github.com/entire-vc/evc-keep/internal/rotation"
 	kstore "github.com/entire-vc/evc-keep/internal/store"
 	"github.com/entire-vc/evc-keep/internal/targets"
@@ -37,6 +36,7 @@ import (
 	"github.com/entire-vc/evc-keep/pkg/provider"
 	"github.com/entire-vc/evc-keep/pkg/provider/memory"
 	prot "github.com/entire-vc/evc-keep/pkg/rotation"
+	"github.com/entire-vc/evc-keep/pkg/runnerproto"
 	"github.com/entire-vc/evc-keep/pkg/secret"
 	"github.com/entire-vc/evc-keep/plugins/mesh"
 	"github.com/google/uuid"
@@ -47,9 +47,14 @@ const (
 	e2ePath    = "builtin://mesh-e2e"
 	e2eSubject = "Alpha"
 	fpBadValue = "kfp1:k1:zzzzzzzzzzzzzzzz"
-	// carrier numbers, 1-based, in meshkey.For order
-	cMCP, cMeshAgents, cFiddler, cEnv = 1, 2, 3, 4
+	// carrier numbers, 1-based
+	cMCP, cMeshAgents, cAgentJSON, cEnv = 1, 2, 3, 4
 )
+
+type e2eCarrier struct {
+	Target runnerproto.Target
+	Member string // JSON agent key field for TargetYAMLScalar fixtures
+}
 
 // lockedBuf is the shared journal: the plugin's slog output and the incident
 // records both land here, and the leak scan reads it.
@@ -246,7 +251,7 @@ type rig struct {
 	jr     *lockedBuf
 	inc    *incidentLog
 	mem    *memory.Provider
-	files  []meshkey.Carrier
+	files  []e2eCarrier
 	roots  []string
 	mkFPK  func() fingerprint.Key
 	eng    *rotation.Engine
@@ -415,10 +420,11 @@ func newRig(t *testing.T, dual bool) *rig {
 		r.roots = append(r.roots, d)
 		return d
 	}
-	r.files, err = meshkey.For(meshkey.Agent{Host: "e2e", Name: e2eSubject, LaneDir: dir("lane"), BinDir: dir("bin"),
-		CfgDir: dir("cfg"), EnvDir: dir("env"), EnvFile: "agent.env"})
-	if err != nil {
-		t.Fatal(err)
+	r.files = []e2eCarrier{
+		{Target: runnerproto.Target{Kind: runnerproto.TargetMCPConfig, Path: filepath.Join(dir("lane"), ".mcp.json"), Field: "mcpServers.evc-mesh.env.MESH_AGENT_KEY", Mode: 0o600}},
+		{Target: runnerproto.Target{Kind: runnerproto.TargetYAMLScalar, Path: filepath.Join(dir("bin"), "mesh-agents.json"), Field: "agents[name=" + e2eSubject + "].agent_key", Mode: 0o600}, Member: "agent_key"},
+		{Target: runnerproto.Target{Kind: runnerproto.TargetYAMLScalar, Path: filepath.Join(dir("cfg"), "agent-config.json"), Field: "agents[name=" + e2eSubject + "].mesh_agent_key", Mode: 0o600}, Member: "mesh_agent_key"},
+		{Target: runnerproto.Target{Kind: runnerproto.TargetEnvFile, Path: filepath.Join(dir("env"), "agent.env"), Field: "MESH_AGENT_KEY", Mode: 0o600}},
 	}
 
 	// The key in use before the rotation: issued by Mesh, sealed as version 1,
@@ -488,35 +494,31 @@ func (r *rig) List(context.Context, rotation.Ref) ([]rotation.Carrier, error) {
 }
 
 // layout writes v into the carrier's file field, leaving the neighbours alone.
-// targets.Write cannot name an agents[name=...] member, so the fixture writes
-// the files itself; reading back is the product's own VerifyCarrier.
-func (r *rig) layout(f meshkey.Carrier, v secret.Value) {
+// reading back uses targets.OwnerOf and targets.Observe.
+func (r *rig) layout(f e2eCarrier, v secret.Value) {
 	r.t.Helper()
 	var val string
 	secret.Expose(v, func(b []byte) { val = string(b) })
 	var body []byte
-	switch f.Kind {
-	case meshkey.AgentEnv:
+	switch f.Target.Kind {
+	case runnerproto.TargetEnvFile:
 		body = []byte("OTHER=" + r.neighbours[0] + "\nMESH_AGENT_KEY=" + val + "\nLATER=" + r.neighbours[1] + "\n")
-	case meshkey.MCPJSON:
+	case runnerproto.TargetMCPConfig:
 		body, _ = json.Marshal(map[string]any{"mcpServers": map[string]any{"evc-mesh": map[string]any{
 			"env": map[string]any{"MESH_AGENT_KEY": val, "OTHER": r.neighbours[0]}}}})
 	default:
-		member := "agent_key"
-		if f.Kind == meshkey.FiddlerJSON {
-			member = "mesh_agent_key"
-		}
+		member := f.Member
 		body, _ = json.Marshal(map[string]any{"agents": []any{
 			map[string]any{"name": "Other", member: r.neighbours[0]},
 			map[string]any{"name": e2eSubject, member: val},
 			map[string]any{"name": "Third", member: r.neighbours[1]},
 		}})
 	}
-	tmp := f.Path + ".tmp"
+	tmp := f.Target.Path + ".tmp"
 	if err := os.WriteFile(tmp, body, 0o600); err != nil {
 		r.t.Fatal(err)
 	}
-	if err := os.Rename(tmp, f.Path); err != nil {
+	if err := os.Rename(tmp, f.Target.Path); err != nil {
 		r.t.Fatal(err)
 	}
 }
@@ -576,7 +578,25 @@ func (r *rig) Verify(_ context.Context, _ rotation.Ref, c rotation.Carrier, _ st
 func (r *rig) read(n int, want string) (targets.VerifyResult, error) {
 	k := r.mkFPK()
 	defer k.Wipe()
-	return targets.VerifyCarrier(r.roots, n, r.files[n-1], want, k)
+	t := r.files[n-1].Target
+	owner, exists, err := targets.OwnerOf(t, nil, nil)
+	if err != nil {
+		return "", err
+	}
+	if !exists {
+		return targets.VerifyAbsent, nil
+	}
+	fp, found, err := targets.Observe(t, owner, nil, nil, k)
+	if err != nil {
+		return "", err
+	}
+	if !found {
+		return targets.VerifyAbsent, nil
+	}
+	if targets.SameFingerprint(fp, want) {
+		return targets.VerifyMatch, nil
+	}
+	return targets.VerifyMismatch, nil
 }
 
 // holds: carrier n holds exactly the key with value v.
@@ -701,7 +721,7 @@ func (r *rig) std2() string { return r.std() }
 // control: the detector must see the key where it really is, or "no leak" means nothing.
 func (r *rig) positiveControl() {
 	r.t.Helper()
-	raw, err := os.ReadFile(r.files[cEnv-1].Path)
+	raw, err := os.ReadFile(r.files[cEnv-1].Target.Path)
 	if err != nil {
 		r.t.Fatal(err)
 	}
@@ -780,9 +800,9 @@ func TestE2EDualKeyBadCarrierDoesNotActivate(t *testing.T) {
 		class rotation.Class
 		stale bool // the carrier is left on the old key
 	}{
-		{"layout refused", func(r *rig) { r.deployFail[cFiddler] = -1 }, rotation.ClassDeployFailed, true},
-		{"layout reports ok, writes nothing", func(r *rig) { r.deployLie[cFiddler] = true }, rotation.ClassFingerprintMismatch, true},
-		{"carrier holds the key but is not healthy", func(r *rig) { r.unhealthy[cFiddler] = true }, rotation.ClassUnhealthy, false},
+		{"layout refused", func(r *rig) { r.deployFail[cAgentJSON] = 1 }, rotation.ClassDeployFailed, true},
+		{"layout reports ok, writes nothing", func(r *rig) { r.deployLie[cAgentJSON] = true }, rotation.ClassFingerprintMismatch, true},
+		{"carrier holds the key but is not healthy", func(r *rig) { r.unhealthy[cAgentJSON] = true }, rotation.ClassUnhealthy, false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -811,18 +831,18 @@ func TestE2EDualKeyBadCarrierDoesNotActivate(t *testing.T) {
 			if r.disabled("1") || !r.resolves("1", r.oldVal) {
 				t.Error("the old version was disabled: the new version was activated")
 			}
-			if tc.stale && (!r.holds(cFiddler, r.oldVal) || r.holds(cFiddler, r.c.Value(1))) {
+			if tc.stale && (!r.holds(cAgentJSON, r.oldVal) || r.holds(cAgentJSON, r.c.Value(1))) {
 				t.Error("the failed carrier must be stale: still on the old key")
 			}
 			// One forward attempt (a DualKey run does not retry: it has a second
 			// valid key) plus one best-effort put-back in the rollback.
-			if tc.class == rotation.ClassDeployFailed && r.deployed[cFiddler] != 2 {
-				t.Errorf("a DualKey run tried the layout %d times: want one forward attempt and one rollback put-back", r.deployed[cFiddler])
+			if tc.class == rotation.ClassDeployFailed && r.deployed[cAgentJSON] != 2 {
+				t.Errorf("a DualKey run tried the layout %d times: want one forward attempt and one rollback put-back", r.deployed[cAgentJSON])
 			}
 			var named bool
 			for _, rec := range r.inc.all() {
 				for _, id := range rec.Carriers {
-					named = named || id == cid(cFiddler)
+					named = named || id == cid(cAgentJSON)
 				}
 			}
 			if !named || !r.inc.has(tc.class) {

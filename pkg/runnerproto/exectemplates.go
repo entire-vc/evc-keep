@@ -107,3 +107,10 @@ func (p HostPolicy) validateExec() error {
 	}
 	return nil
 }
+
+// IsVersionPairTemplate restricts pairs to a fixed executable and a single
+// template-owned environment variable, with no network or dynamic arguments.
+func IsVersionPairTemplate(t execpolicy.Template) bool {
+	return t.Network.Mode == execpolicy.NetNone && len(t.Network.Destinations) == 0 &&
+		len(t.Argv) == 1 && len(t.Params) == 0 && len(t.SecretEnv) == 1
+}

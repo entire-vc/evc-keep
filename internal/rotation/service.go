@@ -275,6 +275,7 @@ func (s *Service) Wait() { s.wg.Wait() }
 // Report answers for a run of ref; a run of another secret or organization
 // is ErrNotFound.
 func (s *Service) Report(ctx context.Context, ref Ref, id uuid.UUID) (RunReport, error) {
+	observedAt := s.e.now()
 	run, err := s.e.store.load(ctx, id)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return s.reportApproval(ctx, ref, id)
@@ -290,13 +291,9 @@ func (s *Service) Report(ctx context.Context, ref Ref, id uuid.UUID) (RunReport,
 		return RunReport{}, err
 	}
 	rep := RunReport{RunID: id, State: run.State, Class: run.Class, Done: run.State == StateDone, Failed: run.State == StateFailed, IncidentOpened: run.IncidentOpened}
-	if run.owesIncident() {
-		// The engine writes the failed state, then opens and records the
-		// incident in a later step under the same lease.
-		if rep.Settling, err = s.e.store.leased(ctx, id, s.e.now()); err != nil {
-			return RunReport{}, err
-		}
-	}
+	// The engine records the incident and releases its lease after writing the
+	// failed state. Use the lease from the same row version as the incident flag.
+	rep.Settling = run.owesIncident() && run.LeaseUntil != nil && !run.LeaseUntil.Before(observedAt)
 	if rep.Done {
 		rep.Version, rep.Fingerprint = run.NewVersion, run.ExpectedFP
 	}

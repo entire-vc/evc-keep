@@ -349,7 +349,7 @@ mutate default-isolation provider.go \
 # Write's log line carries names and versions, never the value — the log
 # capture in the leak test must see a planted value.
 mutate write-logs-value provider.go \
-	'p.log.Info("write", "secret_id", loggableID(ref.Path), "version_id", versionString(version))' \
+	'p.log.Info("write", "secret_id", loggableID(ref.Path), "version_id", m.Version)' \
 	'secret.Expose(v, func(b []byte) { p.log.Info("write", "secret_id", loggableID(ref.Path), "version_id", string(b)) })' \
 	TestLeakInLogs_BuiltinSurfaces
 
@@ -369,6 +369,168 @@ mutate disable-last-version store.go \
 	'if active <= 1 {' \
 	'if active <= 0 {' \
 	TestConformance/disable_two_phase
+
+# TOTPVault (console second factor). Each property of the seed's lifecycle and
+# of the check around VerifyTOTP is switched off in turn.
+# A step is accepted once: the replay check, the step recorded by Confirm, and
+# the row lock that serialises two requests carrying the same code.
+mutate totp-replay-allowed totp_vault.go \
+	'if !ok || (st.hasStep && step <= st.lastStep) {' \
+	'if !ok {' \
+	TestTOTPConfirmThenVerifyAcceptsEachStepOnce
+mutate totp-confirm-step-not-recorded totp_vault.go \
+	'org, user, now, step); err != nil {' \
+	'org, user, now, step-1); err != nil {' \
+	TestTOTPConfirmThenVerifyAcceptsEachStepOnce
+mutate totp-state-not-locked totp_vault.go \
+	'WHERE org_id = $1 AND user_id = $2 FOR UPDATE`' \
+	'WHERE org_id = $1 AND user_id = $2`' \
+	TestTOTPConcurrentReplayAcceptsOnce
+# Five failures in a row block the factor for 15 minutes.
+mutate totp-lock-ignored totp_vault.go \
+	'func (s totpState) locked(now time.Time) bool { return now.Before(s.lockedUntil) }' \
+	'func (s totpState) locked(now time.Time) bool { return false }' \
+	TestTOTPLocksAfterFiveFailuresForFifteenMinutes
+mutate totp-lock-never-set totp_vault.go \
+	'if failed >= totpMaxFailures {' \
+	'if false {' \
+	TestTOTPLocksAfterFiveFailuresForFifteenMinutes
+mutate totp-lock-threshold-6 totp_vault.go \
+	'totpMaxFailures = 5' \
+	'totpMaxFailures = 6' \
+	TestTOTPLocksAfterFiveFailuresForFifteenMinutes
+mutate totp-lock-one-minute totp_vault.go \
+	'totpLockout     = 15 * time.Minute' \
+	'totpLockout     = time.Minute' \
+	TestTOTPLocksAfterFiveFailuresForFifteenMinutes
+# Erase crypto-erases both slots and drops the state; Confirm and Begin erase
+# the seeds they replace.
+mutate totp-erase-noop totp_vault.go \
+	'if err := t.eraseSlot(ctx, tx, org, user, slot, ""); err != nil {' \
+	'if err := error(nil); err != nil { _ = slot' \
+	TestTOTPEraseCleansOrphanSeeds
+mutate totp-erase-no-slots totp_vault.go \
+	'for _, slot := range []string{totpPending, totpActive} {' \
+	'for _, slot := range []string{} {' \
+	TestTOTPEraseCleansOrphanSeeds
+mutate totp-erase-keeps-state totp_vault.go \
+	'`DELETE FROM console_totp WHERE' \
+	'`SELECT 1 FROM console_totp WHERE' \
+	TestTOTPEraseCryptoErasesAndResets
+mutate totp-confirm-keeps-old-active totp_vault.go \
+	'if err := t.eraseSlot(ctx, tx, org, user, totpActive, meta.Version); err != nil {' \
+	'if err := error(nil); err != nil { _ = meta' \
+	TestTOTPConfirmReplacesAndErasesTheOldSeed
+mutate totp-confirm-keeps-pending totp_vault.go \
+	'if err := t.eraseSlot(ctx, tx, org, user, totpPending, ""); err != nil {' \
+	'if err := error(nil); err != nil {' \
+	TestTOTPConfirmThenVerifyAcceptsEachStepOnce
+mutate totp-begin-keeps-old-pending totp_vault.go \
+	'if err := t.eraseSlot(ctx, tx, org, user, totpPending, meta.Version); err != nil {' \
+	'if err := error(nil); err != nil { _ = meta' \
+	TestTOTPBeginReplacesThePendingSeed
+# The seed leaves only in the URI Begin returns: a log line or an error that
+# carries it must turn the leak test red.
+mutate totp-seed-logged totp_vault.go \
+	'return keyURI(seed, account, issuer), nil' \
+	'uri := keyURI(seed, account, issuer); t.local.log.Debug("totp enrollment", "uri", uri); return uri, nil' \
+	TestTOTPSeedNeverLeaves
+mutate totp-seed-in-error totp_vault.go \
+	'defer pending.Wipe()' \
+	'defer pending.Wipe(); if code == "000000" { var s string; secret.Expose(pending, func(b []byte) { s = string(b) }); return false, errors.New(s) }' \
+	TestTOTPSeedNeverLeaves
+mutate totp-path-in-catalog-namespace totp_vault.go \
+	'func totpPrefix(user uuid.UUID) string { return "identity/" + user.String() + "/totp/" }' \
+	'func totpPrefix(user uuid.UUID) string { return "builtin://identity/" + user.String() + "/totp/" }' \
+	TestTOTPSeedPathIsUnreachableThroughTheCatalog
+
+# The seed is 20 bytes drawn from the random source.
+mutate totp-seed-not-random totp_vault.go \
+	'if _, err := io.ReadFull(src, raw); err != nil {' \
+	'if _, err := io.ReadFull(src, raw[:0]); err != nil {' \
+	TestTOTPBeginReturnsAnOtpauthURIForTheSealedSeed
+mutate totp-seed-10-bytes totp_vault.go \
+	'totpSeedBytes   = 20' \
+	'totpSeedBytes   = 10' \
+	TestTOTPBeginReturnsAnOtpauthURIForTheSealedSeed
+# Verify needs a confirmed factor and honours the lockout on its own; Confirm
+# honours it too and tells a used-up enrollment apart.
+mutate totp-verify-unconfirmed totp_vault.go \
+	'if !found || !st.confirmed {' \
+	'if !found {' \
+	TestTOTPConfirmThenVerifyAcceptsEachStepOnce
+mutate totp-verify-ignores-lock totp_vault.go \
+	'if !found || !st.confirmed {' \
+	'if st.lockedUntil = (time.Time{}); !found || !st.confirmed {' \
+	TestTOTPLocksAfterFiveFailuresForFifteenMinutes
+# Confirm precedes Verify; the second occurrence is Verify's own guard.
+MUTATION_OCCURRENCE=1 mutate totp-confirm-ignores-lock totp_vault.go \
+	'if st.locked(now) {' \
+	'if false {' \
+	TestTOTPLocksAfterFiveFailuresForFifteenMinutes
+mutate totp-confirm-nopending-class totp_vault.go \
+	'if errors.Is(err, provider.ErrNotFound) || errors.Is(err, provider.ErrDisabled) {' \
+	'if false {' \
+	TestTOTPConfirmThenVerifyAcceptsEachStepOnce
+# One operation, one connection: a seed read or write outside the
+# transaction that holds the row lock exhausts a small pool.
+mutate totp-resolve-second-connection totp_vault.go \
+	'active, _, err := t.txProvider(org, tx).Resolve(' \
+	'active, _, err := t.local.Provider(org.String(), "", "", "").Resolve(' \
+	TestTOTPDoesNotExhaustPool
+mutate totp-write-second-connection totp_vault.go \
+	'meta, err := p.writeTx(ctx, tx, provider.Ref{Path: totpPath(user, totpPending)}, seed)' \
+	'meta, err := t.local.Provider(org.String(), "", "", "").Write(ctx, provider.Ref{Path: totpPath(user, totpPending)}, seed)' \
+	TestTOTPDoesNotExhaustPool
+mutate totp-confirm-promotes-outside-transaction totp_vault.go \
+	'meta, err := p.writeTx(ctx, tx, provider.Ref{Path: totpPath(user, totpActive)}, pending)' \
+	'meta, err := t.local.Provider(org.String(), "", "", "").Write(ctx, provider.Ref{Path: totpPath(user, totpActive)}, pending)' \
+	TestTOTPConfirmIsAtomic
+# The leak witness itself must see byte formatting and opaque multi-errors.
+# Keep the original body as an uncalled helper so disabling the guard does
+# not merely produce an unused import or an unreachable-code build error.
+mutate totp-detector-disabled totp_leak_test.go \
+	'func (d seedDetector) In(s string) bool {' \
+	'func (d seedDetector) In(s string) bool { return false }; func (d seedDetector) disabledIn(s string) bool {' \
+	TestTOTPSeedDetector
+mutate totp-detector-misses-formatted-bytes totp_leak_test.go \
+	'for _, form := range d.formatted {' \
+	'for _, form := range d.formatted[:0] {' \
+	TestTOTPSeedDetector
+mutate totp-error-check-disabled totp_leak_test.go \
+	'func totpErrorContainsSeed(det seedDetector, err error) bool {' \
+	'func totpErrorContainsSeed(det seedDetector, err error) bool { return false }; func disabledTOTPErrorCheck(det seedDetector, err error) bool {' \
+	TestTOTPSeedErrorTree
+mutate totp-error-tree-skips-children totp_leak_test.go \
+	'for _, child := range group.Unwrap() {' \
+	'for _, child := range group.Unwrap()[:0] {' \
+	TestTOTPSeedErrorTree
+mutate totp-database-check-disabled totp_database_test.go \
+	'func totpDatabaseLeaks(t *testing.T, f *totpFixture, det seedDetector) []string {' \
+	'func totpDatabaseLeaks(t *testing.T, f *totpFixture, det seedDetector) []string { return nil }; func disabledTOTPDatabaseCheck(t *testing.T, f *totpFixture, det seedDetector) []string {' \
+	TestTOTPSeedDatabaseInventory
+mutate totp-database-limited-to-vault totp_database_test.go \
+	"WHERE schemaname = 'public' ORDER BY tablename" \
+	"WHERE schemaname = 'public' AND tablename IN ('console_totp', 'keep_envelope') ORDER BY tablename" \
+	TestTOTPSeedDatabaseInventory
+# The trigger is tested on migrations applied to a fresh scratch database.
+mutate totp-delete-trigger-disabled internal/store/migrations/00070_console_totp.sql \
+	'    FOR EACH ROW EXECUTE FUNCTION console_totp_erase_seeds();' \
+	'    FOR EACH ROW WHEN (false) EXECUTE FUNCTION console_totp_erase_seeds();' \
+	TestTOTPDeletionCryptoErasesSeeds
+mutate totp-delete-erases-other-user internal/store/migrations/00070_console_totp.sql \
+	"AND secret_id IN ('identity/' || OLD.user_id::text || '/totp/pending'," \
+	"AND true OR secret_id IN ('identity/' || OLD.user_id::text || '/totp/pending'," \
+	TestTOTPDeletionCryptoErasesSeeds
+mutate totp-delete-erases-other-org internal/store/migrations/00070_console_totp.sql \
+	'WHERE store_org = OLD.org_id::text' \
+	'WHERE true' \
+	TestTOTPDeletionPreservesOtherScopes
+# The Up trigger is the first scope guard; Down has its own seed-erasure guard.
+MUTATION_OCCURRENCE=1 mutate totp-delete-erases-other-scope internal/store/migrations/00070_console_totp.sql \
+	"AND store_workspace = '' AND store_project = '' AND store_user = ''" \
+	'AND true' \
+	TestTOTPDeletionPreservesOtherScopes
 
 . "$root/scripts/lib/baseline-diag.sh"
 baseline_rc=0

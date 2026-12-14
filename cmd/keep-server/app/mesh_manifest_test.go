@@ -126,18 +126,28 @@ func TestMeshRotatorManifestIsNarrow(t *testing.T) {
 
 // keepAPIRights are the Mesh rights Keep uses, each for a call or a data set
 // it actually takes (README, Permissions): the hierarchy snapshot and its
-// parts, agent-key metadata, and the confirmation card. A right Keep does not
-// use is not asked for: Mesh maps no route to secrets:write, Keep writes no
-// comment, and the reverse direction (Mesh storing its x-secret settings in
-// Keep) is Keep's own API, signed with the install's events secret, and needs
-// no right in Mesh.
+// parts, and the confirmation card. A right Keep does not use is not asked for:
+// Keep makes no call to the agent-keys API (agent-key metadata arrives via the
+// hierarchy snapshot and agent.key.* events; agent_keys:read belongs only to
+// keep-rotator), Mesh maps no route to secrets:write, Keep writes no comment,
+// and the reverse direction (Mesh storing its x-secret settings in Keep) is
+// Keep's own API, signed with the install's events secret, and needs no right
+// in Mesh.
 var keepAPIRights = []string{
-	"agent_keys:read", "agents:read", "members:read", "projects:read", "tasks:write", "workspaces:read",
+	"agents:read", "members:read", "projects:read", "tasks:write", "workspaces:read",
 }
 
 // unusedRights are the rights the manifest once declared without a use; the
 // test names them so a return is reported by name.
-var unusedRights = []string{"comments:write", "secrets:write"}
+var unusedRights = []string{"agent_keys:read", "comments:write", "secrets:write"}
+
+// keepUISlots are the Mesh UI slots Keep declares. Mesh renders the workspace
+// settings form from settings.workspace without a capability slot;
+// workspace.settings is retired.
+var keepUISlots = []string{"sidebar.item"}
+
+// unusedUISlots are the retired UI slots the manifest must not declare again.
+var unusedUISlots = []string{"workspace.settings"}
 
 func TestMeshManifestDeclaresOnlyUsedRights(t *testing.T) {
 	m := readManifestCaps(t, keepManifestPath)
@@ -159,6 +169,24 @@ func TestMeshManifestDeclaresOnlyUsedRights(t *testing.T) {
 		}
 		if slices.Contains(keepAPIRights, r) {
 			t.Errorf("%q is listed both as used and as unused", r)
+		}
+	}
+	ui := slices.Clone(m.Capabilities.UI)
+	sort.Strings(ui)
+	if !slices.Equal(ui, keepUISlots) {
+		t.Errorf("keep ui %v, want exactly %v", m.Capabilities.UI, keepUISlots)
+	}
+	for _, s := range m.Capabilities.UI {
+		if !slices.Contains(keepUISlots, s) {
+			t.Errorf("keep manifest declares UI slot %q, which Keep does not use", s)
+		}
+	}
+	for _, s := range unusedUISlots {
+		if slices.Contains(m.Capabilities.UI, s) {
+			t.Errorf("keep manifest declares retired UI slot %q", s)
+		}
+		if slices.Contains(keepUISlots, s) {
+			t.Errorf("%q is listed both as used and as unused", s)
 		}
 	}
 }
@@ -190,6 +218,13 @@ func TestReadmeDescribesEveryManifestPermission(t *testing.T) {
 		for _, name := range list {
 			if !readmeHasRow(section, name) {
 				t.Errorf("README Permissions has no row for %s that says what Keep does", name)
+			}
+		}
+	}
+	for _, list := range [][]string{unusedRights, unusedUISlots} {
+		for _, name := range list {
+			if readmeHasRow(section, name) {
+				t.Errorf("README Permissions still lists retired/unused %s", name)
 			}
 		}
 	}

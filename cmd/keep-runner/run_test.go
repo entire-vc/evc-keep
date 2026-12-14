@@ -27,8 +27,10 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/entire-vc/evc-keep/internal/builtin"
+	"github.com/entire-vc/evc-keep/internal/obs"
 	"github.com/entire-vc/evc-keep/internal/runner"
 	"github.com/entire-vc/evc-keep/internal/runner/execrun"
+	"github.com/entire-vc/evc-keep/internal/targets"
 	"github.com/entire-vc/evc-keep/internal/testutil/canary"
 	"github.com/entire-vc/evc-keep/pkg/execpolicy"
 	"github.com/entire-vc/evc-keep/pkg/fingerprint"
@@ -175,7 +177,7 @@ func runOnce(t *testing.T, value string, probeCanary bool, ex *execOpts) {
 	}
 	caPub, caPriv, _ := ed25519.GenerateKey(rand.Reader)
 	caTmpl := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "ca"}, NotBefore: time.Now().Add(-time.Hour),
-		NotAfter: time.Now().Add(time.Hour), IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign}
+		NotAfter: time.Now().Add(60 * 24 * time.Hour), IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign}
 	caDER, _ := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, caPub, caPriv)
 	ca, _ := x509.ParseCertificate(caDER)
 	pool := x509.NewCertPool()
@@ -184,7 +186,7 @@ func runOnce(t *testing.T, value string, probeCanary bool, ex *execOpts) {
 	orgID, runnerID := uuid.NewString(), uuid.NewString()
 	rpub, rpriv, _ := ed25519.GenerateKey(rand.Reader)
 	certTmpl := &x509.Certificate{SerialNumber: big.NewInt(2), Subject: pkix.Name{Organization: []string{orgID}, CommonName: runnerID},
-		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour), ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}}
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(30 * 24 * time.Hour), ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}}
 	certDER, err := x509.CreateCertificate(rand.Reader, certTmpl, ca, rpub, caPriv)
 	if err != nil {
 		t.Fatal(err)
@@ -334,5 +336,50 @@ func runOnce(t *testing.T, value string, probeCanary bool, ex *execOpts) {
 	}
 	if ents, _ := os.ReadDir(filepath.Join(base, "state", "outbox")); len(ents) != 0 {
 		t.Fatalf("outbox not empty: %d", len(ents))
+	}
+}
+
+func TestRunnerDeployDepsSystemdCredPlaintextFallback(t *testing.T) {
+	var buf bytes.Buffer
+	log := obs.New(&buf)
+	if deps := runnerDeployDeps(runnerproto.HostPolicy{}, log); len(deps.WriteOptions) != 0 {
+		t.Fatalf("disabled fallback returned %d write options, want 0", len(deps.WriteOptions))
+	}
+	deps := runnerDeployDeps(runnerproto.HostPolicy{SystemdCredPlaintextFallback: true}, log)
+	if len(deps.WriteOptions) != 1 {
+		t.Fatalf("enabled fallback returned %d write options, want 1", len(deps.WriteOptions))
+	}
+	if _, err := os.Stat("/usr/bin/systemd-creds"); err == nil {
+		return
+	}
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := canary.New()
+	key, err := fingerprint.GenerateKey("store1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	credPath := filepath.Join(dir, "cred")
+	tg := runnerproto.Target{
+		Kind: runnerproto.TargetSystemdCredential,
+		Path: credPath,
+		Mode: 0o600,
+		UID:  int64(os.Geteuid()),
+		GID:  int64(os.Getegid()),
+	}
+	v := secret.New([]byte(c.Value(1)))
+	defer v.Wipe()
+	fp, err := targets.Write(tg, v, []int64{1}, []int64{1}, key, deps.WriteOptions...)
+	if err != nil || fp == "" {
+		t.Fatalf("Write with runnerDeployDeps failed: fp=%q err=%v", fp, err)
+	}
+	logs := buf.String()
+	if !strings.Contains(logs, "plaintext_fallback") || !strings.Contains(logs, string(runnerproto.TargetSystemdCredential)) {
+		t.Fatalf("fallback log missing expected attributes: %s", logs)
+	}
+	if c.In(logs) || strings.Contains(logs, credPath) {
+		t.Fatalf("logs leaked secret canary or path: %s", logs)
 	}
 }

@@ -135,14 +135,18 @@ type Host struct {
 // registered reports whether this exact production target was approved;
 // it is also trusted server state, not a caller-controlled flag.
 func Evaluate(p Policy, host Host, secretID uuid.UUID, class string, target runnerproto.Target, registered bool) (Decision, error) {
+	decision, _, err := evaluateDeploy(p, host, secretID, class, target, registered)
+	return decision, err
+}
+
+// evaluateDeploy also reports whether an organization rule matched. A rule
+// match and the requirement for a human decision are independent for prod.
+func evaluateDeploy(p Policy, host Host, secretID uuid.UUID, class string, target runnerproto.Target, registered bool) (Decision, bool, error) {
 	if secretID == uuid.Nil || !validPolicy(p) || target.Validate() != nil || networkTarget(target) {
-		return "", ErrInvalidArgument
+		return "", false, ErrInvalidArgument
 	}
 	if class == "prod" && (!host.AttributesKnown || host.UIDShared) {
-		return "", ErrPolicyDenied
-	}
-	if class == "prod" && !registered {
-		return ApprovalRequired, nil
+		return "", false, ErrPolicyDenied
 	}
 	for _, rule := range p.Rules {
 		if rule.SecretID != secretID {
@@ -165,10 +169,13 @@ func Evaluate(p Policy, host Host, secretID uuid.UUID, class string, target runn
 			}
 		}
 		if matched {
-			return Allow, nil
+			if class == "prod" && !registered {
+				return ApprovalRequired, true, nil
+			}
+			return Allow, true, nil
 		}
 	}
-	return ApprovalRequired, nil
+	return ApprovalRequired, false, nil
 }
 
 func networkTarget(target runnerproto.Target) bool {

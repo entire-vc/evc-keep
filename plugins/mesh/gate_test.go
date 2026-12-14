@@ -113,6 +113,32 @@ func spec() gatecard.Spec {
 		RequestHash: strings.Repeat("ab", 32), Deadline: time.Now().Add(time.Hour)}
 }
 
+func TestBBPluginNotificationNeverArmsHumanGate(t *testing.T) {
+	s := newGateStub(t)
+	var logs bytes.Buffer
+	g, _, _ := newGates(t, s, &logs)
+	c := canary.New()
+	s.note = c.Value(1) // hostile credential in the remote response, never log it
+	sp := spec()
+	sp.NotificationOnly = true
+	sp.Body = "Review this request in Keep: https://keep.example.test/console/approvals/" + uuid.NewString()
+	if _, err := g.Create(context.Background(), sp); err != nil {
+		t.Fatal("notification creation failed")
+	}
+	calls := s.seen()
+	if len(calls) != 2 || !strings.HasSuffix(calls[1], "/external-ref") {
+		t.Fatal("notification armed a human gate or missed its binding")
+	}
+	for _, raw := range s.bodys {
+		if c.In(string(raw)) {
+			t.Fatal("credential leaked into notification")
+		}
+	}
+	if logs.Len() == 0 || c.In(logs.String()) {
+		t.Fatal("notification journal missing or contains credential")
+	}
+}
+
 func TestGatesCreateBindsHashAndArmsGate(t *testing.T) {
 	s := newGateStub(t)
 	var buf bytes.Buffer

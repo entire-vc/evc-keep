@@ -401,11 +401,18 @@ func (s *Sealer) Purge(ctx context.Context, org, actor string, st EnvelopeStore)
 	if org == "" {
 		return failed("invalid_scope", ErrInvalidScope)
 	}
+	locked, release, err := s.store.Lock(ctx, org, true)
+	if err != nil {
+		return failed("lock_failed", fmt.Errorf("sealer: purge: lock: %w", err))
+	}
+	defer func() { _ = release(context.WithoutCancel(ctx)) }()
+	ls := s.WithStore(locked)
+	st = bindEnvelopeStore(st, locked)
 	used := map[string]bool{}
 	if err := st.Each(ctx, org, func(_ Ref, e Envelope) error { used[e.KEKID] = true; return nil }); err != nil {
 		return failed("scan_failed", err)
 	}
-	retired, err := s.store.RetiredList(ctx, org)
+	retired, err := ls.store.RetiredList(ctx, org)
 	if err != nil {
 		return failed("list_failed", err)
 	}
@@ -416,13 +423,20 @@ func (s *Sealer) Purge(ctx context.Context, org, actor string, st EnvelopeStore)
 		}
 	}
 	if len(toPurge) > 0 {
-		if err := s.store.Purge(ctx, org, toPurge); err != nil {
+		if err := ls.store.Purge(ctx, org, toPurge); err != nil {
 			return failed("purge_failed", err)
 		}
 	}
 	n := len(toPurge)
 	s.audit.Record(Event{Action: "kek_purged", Org: org, Actor: actor, Purged: n})
 	return n, nil
+}
+
+func bindEnvelopeStore(es EnvelopeStore, locked Store) EnvelopeStore {
+	if lb, ok := es.(LockBound); ok {
+		return lb.BindToLock(locked)
+	}
+	return es
 }
 
 // retire marks retired every KEK currently active for org whose domain does

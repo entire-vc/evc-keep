@@ -33,7 +33,7 @@ import (
 
 // These checks examine actual wire JSON, not the server's response structs.
 var catalogWireFields = map[string]string{ //nolint:gosec // G101: response field names, no credential literals
-	"secret":  "id name scope class type description store provider_ref current_version created_at updated_at expires_at owner",
+	"secret":  "id name scope class type description store provider_ref current_version created_at updated_at expires_at rotate_every rotation_due_at owner",
 	"store":   "id name provider",
 	"version": "version created_at created_by fingerprint length status",
 	"error":   "error_class message request_id",
@@ -810,6 +810,12 @@ func (w *catalogAudit) auditCLI(t *testing.T) {
 // assertion; an ordinary run checks that every planted defect is detected.
 func TestCatalogAuditDetectors(t *testing.T) {
 	c := canary.New()
+	for _, raw := range []string{
+		`{"id":"safe","expires_at":null,"rotate_every":null,"rotation_due_at":null}`,
+		`{"id":"safe","expires_at":"2035-01-01T00:00:00Z","rotate_every":2147483647,"rotation_due_at":"2035-01-01T00:00:00Z"}`,
+	} {
+		catalogSafe(t, catalogWireCheck([]byte(raw), "secret", true), "lifetime metadata positive control")
+	}
 	for _, shape := range []string{"secret", "store", "version", "error", "result", "issue"} {
 		t.Run("fields_"+shape, func(t *testing.T) {
 			key := strings.Fields(catalogWireFields[shape])[0]

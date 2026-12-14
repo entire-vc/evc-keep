@@ -41,7 +41,8 @@ const (
 	TargetSystemdCredential TargetKind = "systemd-credential" //nolint:gosec // G101: a target kind name, not a credential
 	TargetMCPConfig         TargetKind = "mcp-config"
 	TargetHermesConfig      TargetKind = "hermes-config"
-	// TargetYAMLScalar is read-only: an exact string scalar in a YAML mapping.
+	// TargetYAMLScalar is an exact string scalar in a YAML or JSON mapping.
+	// Writing requires an explicit allow_write opt-in in HostPolicy.
 	TargetYAMLScalar TargetKind = "yaml-scalar"
 )
 
@@ -68,7 +69,7 @@ func (k TargetKind) SupportsAction(a Action) bool {
 	}
 	switch a {
 	case ActionDeploy:
-		return k != TargetYAMLScalar
+		return true
 	case ActionVerify:
 		return true
 	case ActionAdopt:
@@ -107,7 +108,8 @@ type Target struct {
 	Path string
 	// Field is the variable or key inside the file: an env name for
 	// env-file, launchd-env and hermes-config (a line in the profile's .env),
-	// a dotted key for mcp-config or yaml-scalar. Empty for file and
+	// a dotted key for mcp-config or yaml-scalar (whose segments may carry
+	// one [name=value] list selector). Empty for file and
 	// systemd-credential.
 	Field string
 	// Unit is the launchd label or systemd unit that consumes the target.
@@ -133,6 +135,14 @@ type Exec struct {
 	// Digest is lowercase hex SHA-256 of the approved template.
 	Digest string
 	Params map[string]string
+	// Pair jobs bind a second version of the same builtin secret.
+	ReplacementVersion     string
+	ReplacementFingerprint string
+}
+
+// HasVersionPair reports whether the job delivers [expected, replacement].
+func (e *Exec) HasVersionPair() bool {
+	return e != nil && e.ReplacementVersion != ""
 }
 
 // Job is one unit of work for one runner. Every field is covered by the
@@ -156,6 +166,16 @@ type Job struct {
 
 // ErrInvalidJob wraps every structural problem with a job.
 var ErrInvalidJob = errors.New("runnerproto: invalid job")
+
+// yamlSegment is one segment of a yaml-scalar field: a mapping key, then at
+// most one [name=value] list selector. No nesting, globs or numeric indexes.
+const yamlSegment = `[A-Za-z0-9_-]+(\[[A-Za-z0-9_-]+=[A-Za-z0-9_.-]{1,64}\])?`
+
+// yamlFieldRe is keyFieldRe where a segment may carry one [name=value]
+// selector: the single list element whose string member name equals value
+// (docs/yaml-carrier-adoption.md). The value may contain dots, so a YAML
+// field is never split on "." without reading the brackets.
+var yamlFieldRe = regexp.MustCompile(`^` + yamlSegment + `(\.` + yamlSegment + `){0,15}$`)
 
 var (
 	uuidV7Re   = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
@@ -236,6 +256,10 @@ func (j Job) Validate() error {
 		}
 		if j.Exec == nil {
 			return invalid("exec job without a template")
+		}
+		if j.Exec.HasVersionPair() && (j.Secret.Provider != ProviderBuiltin || (j.Secret.Scope != "dev" && j.Secret.Scope != ProdScope) ||
+			j.Exec.ReplacementVersion == j.ExpectedVersion) {
+			return invalid("exec version pair")
 		}
 		return j.Exec.validate()
 	default:
@@ -321,7 +345,11 @@ func (t Target) validateField() error {
 			return invalid("field must be an environment variable name")
 		}
 	case TargetMCPConfig, TargetYAMLScalar:
-		if !keyFieldRe.MatchString(t.Field) || len(t.Field) > 256 {
+		re := keyFieldRe
+		if t.Kind == TargetYAMLScalar {
+			re = yamlFieldRe
+		}
+		if !re.MatchString(t.Field) || len(t.Field) > 256 {
 			return invalid("field must be a dotted key")
 		}
 	default:
@@ -341,6 +369,11 @@ func (e *Exec) validate() error {
 		return invalid("template_id")
 	case !digestRe.MatchString(e.Digest):
 		return invalid("template digest")
+	case e.HasVersionPair() && (!versionRe.MatchString(e.ReplacementVersion) ||
+		!fingerprint.Valid(e.ReplacementFingerprint) || len(e.Params) != 0):
+		return invalid("exec replacement")
+	case !e.HasVersionPair() && e.ReplacementFingerprint != "":
+		return invalid("exec replacement fingerprint without a version")
 	}
 	for _, k := range sortedKeys(e.Params) {
 		if !paramRe.MatchString(k) || len(e.Params[k]) > 1024 {

@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"errors"
 	"log/slog"
 	"net/http"
@@ -8,6 +9,7 @@ import (
 
 	"github.com/entire-vc/evc-keep/internal/apperr"
 	"github.com/entire-vc/evc-keep/internal/audit"
+	"github.com/entire-vc/evc-keep/internal/catalog"
 	"github.com/entire-vc/evc-keep/internal/identity"
 	"github.com/entire-vc/evc-keep/internal/reqid"
 	"github.com/entire-vc/evc-keep/internal/tenancy"
@@ -34,6 +36,13 @@ func requireOrgAdmin(ir *identity.Repo, r *http.Request, p identity.Principal) (
 	if p.Kind != identity.KindUser {
 		return false, nil
 	}
+	scoped, err := catalog.ScopeContains(r.Context(), ir, p.OrgID, p.Scope, tenancy.Org(p.OrgID))
+	if err != nil {
+		return false, err
+	}
+	if !scoped {
+		return false, nil
+	}
 	role, ok, err := ir.UserRole(r.Context(), p.OrgID, p.ID, tenancy.Org(p.OrgID).String())
 	if err != nil {
 		return false, err
@@ -41,41 +50,41 @@ func requireOrgAdmin(ir *identity.Repo, r *http.Request, p identity.Principal) (
 	return ok && role == identity.RoleAdmin, nil
 }
 
-// validScope reports whether s has the "level:uuid" shape the tenancy
-// model's own wire notation uses ([tenancy.Scope.String]'s format), and,
-// for the org level, that it names the calling admin's own organization.
-// req.Scope reached [identity.Repo.Issue] unvalidated, was stored verbatim,
-// and was copied into every audit record
-// this token's actions later produce (internal/audit's closed-field
-// contract has no room for free text there) — this closes that specific
-// injection surface. It does not yet confirm a ws/proj/user id actually
-// belongs to callerOrg (that needs a repo lookup this route has no
-// dependency wired for), and whether "scope" should gate an issued token's
-// rights at all — it currently does not, see identity.Repo's own doc — is
-// a separate, still-open design question raised on this MR, not decided
-// here.
-func validScope(callerOrg uuid.UUID, s string) bool {
+func validScope(ctx context.Context, ir *identity.Repo, callerOrg uuid.UUID, s string) (tenancy.Scope, bool, error) {
 	if len(s) > 64 {
-		return false
+		return tenancy.Scope{}, false, nil
 	}
 	level, id, ok := strings.Cut(s, ":")
 	if !ok {
-		return false
+		return tenancy.Scope{}, false, nil
 	}
 	scopeID, err := uuid.Parse(id)
-	if err != nil {
-		return false
+	if err != nil || scopeID == uuid.Nil {
+		return tenancy.Scope{}, false, nil
 	}
 	switch tenancy.Level(level) {
 	case tenancy.LevelOrg:
-		return scopeID == callerOrg
+		if scopeID != callerOrg {
+			return tenancy.Scope{}, false, nil
+		}
+		return tenancy.Org(callerOrg), true, nil
 	case tenancy.LevelWorkspace, tenancy.LevelProject, tenancy.LevelUser:
-		return true
+		exists, err := ir.ScopeInOrg(ctx, callerOrg, level, scopeID)
+		if err != nil {
+			return tenancy.Scope{}, false, err
+		}
+		if !exists {
+			return tenancy.Scope{}, false, nil
+		}
+		return tenancy.Scope{Level: tenancy.Level(level), ID: scopeID}, true, nil
 	case PollerScopePrefix:
 		// The restart poller's role: bound to the caller's own organization.
-		return scopeID == callerOrg
+		if scopeID != callerOrg {
+			return tenancy.Scope{}, false, nil
+		}
+		return tenancy.Org(callerOrg), true, nil
 	default:
-		return false
+		return tenancy.Scope{}, false, nil
 	}
 }
 
@@ -167,8 +176,23 @@ func (s *tokenRoutes) handleIssueToken(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, apperr.ClassInvalidArgument, "principal_id is not a valid id", requestID)
 		return
 	}
-	if !validScope(p.OrgID, req.Scope) {
-		writeError(w, http.StatusBadRequest, apperr.ClassInvalidArgument, "scope must be org|ws|proj|user:<uuid>, and an org scope must be the caller's own", requestID)
+	targetScope, scopeOK, err := validScope(r.Context(), s.ir, p.OrgID, req.Scope)
+	if err != nil {
+		writeAppError(w, err, requestID)
+		return
+	}
+	if !scopeOK {
+		writeError(w, http.StatusBadRequest, apperr.ClassInvalidArgument, "scope must belong to the caller's organization and be org|ws|proj|user:<uuid>", requestID)
+		return
+	}
+	allowed, err := catalog.ScopeContains(r.Context(), s.ir, p.OrgID, p.Scope, targetScope)
+	if err != nil {
+		writeAppError(w, err, requestID)
+		return
+	}
+	if !allowed {
+		writeError(w, http.StatusNotFound, apperr.ClassNotFound, "not found", requestID)
+		s.appendAudit(r, p, requestID, audit.ActionTokenIssue, audit.StatusFailed, audit.ErrClassPermissionDenied)
 		return
 	}
 	if strings.HasPrefix(req.Scope, PollerScopePrefix+":") && kind != identity.KindService {

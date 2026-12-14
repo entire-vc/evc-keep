@@ -5,6 +5,7 @@ import (
 	"errors"
 	"time"
 
+	"github.com/entire-vc/evc-keep/internal/audit"
 	"github.com/entire-vc/evc-keep/internal/meshgate"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -37,9 +38,12 @@ func (g GateApprovals) Get(ctx context.Context, org, id uuid.UUID) (meshgate.App
 		kind = "exec"
 	case a.Adopt:
 		kind = "adopt"
+	case a.Retire:
+		kind = "retire"
 	}
 	return meshgate.Approval{ID: a.ID, Status: a.Status, BindingHash: a.BindingHash, RequesterID: a.Requester.ID,
-		ExpiresAt: a.ExpiresAt, SecretName: a.SecretName, Class: a.SecretClass, Kind: kind, RequestID: a.RequestID, Scope: a.Scope}, nil
+		ConsoleOnly: a.Requester.Via == "bb-plugin",
+		ExpiresAt:   a.ExpiresAt, SecretName: a.SecretName, Class: a.SecretClass, Kind: kind, RequestID: a.RequestID, Scope: a.Scope}, nil
 }
 
 // Decide implements meshgate.Approvals. The reason is fixed: what a person
@@ -50,7 +54,7 @@ func (g GateApprovals) Decide(ctx context.Context, org, id, approver uuid.UUID, 
 		reason = "rejected through a Mesh gate card"
 	}
 	_, err := g.Src.Decide(ctx, DecideInput{OrgID: org, ApprovalID: id, ApproverID: approver, ApproverIsUser: true,
-		Approve: approve, Reason: reason, BindingHash: hash})
+		DecisionVia: audit.ViaMeshPlugin, Approve: approve, Reason: reason, BindingHash: hash})
 	return gateErr(err)
 }
 
@@ -70,7 +74,7 @@ func gateErr(err error) error {
 		return meshgate.ErrSelf
 	case errors.Is(err, ErrNotHuman):
 		return meshgate.ErrNotHuman
-	case errors.Is(err, ErrRefused):
+	case errors.Is(err, ErrRefused), errors.Is(err, ErrDecisionChannel), errors.Is(err, ErrDecisionAAL):
 		return meshgate.ErrNotExecutable
 	}
 	return meshgate.ErrUnavailable
@@ -79,10 +83,11 @@ func gateErr(err error) error {
 // Confirmation is a new approval, as it is about to be shown to a person.
 type Confirmation struct {
 	OrgID, ApprovalID uuid.UUID
-	Kind              string // deploy, exec, rotate or adopt
+	Kind              string // deploy, exec, rotate, adopt or retire
 	SecretName        string
 	SecretClass       string
 	RequestID         string
+	RequesterVia      audit.ActorVia
 	BindingHash       [32]byte
 	ExpiresAt         time.Time
 }
@@ -107,7 +112,7 @@ func (g GateConfirmer) Confirm(ctx context.Context, tx pgx.Tx, c Confirmation) (
 		return nil, ErrUnavailable
 	}
 	undo, err := g.Svc.OpenTx(ctx, tx, meshgate.Request{Org: c.OrgID, Approval: c.ApprovalID, Kind: c.Kind, SecretName: c.SecretName,
-		Class: c.SecretClass, RequestID: c.RequestID, BindingHash: c.BindingHash, ExpiresAt: c.ExpiresAt})
+		Class: c.SecretClass, RequestID: c.RequestID, ConsoleOnly: c.RequesterVia == "bb-plugin", BindingHash: c.BindingHash, ExpiresAt: c.ExpiresAt})
 	if err != nil {
 		return nil, ErrUnavailable
 	}

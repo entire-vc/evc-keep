@@ -59,7 +59,27 @@ A policy is a JSON object with three independent lists:
 
 At most 128 entries in each list. YAML has no deployment or rotation writer.
 
-## Setting the policy
+## Editing in Keep Console
+
+Sign in as an organization administrator, complete two-factor authentication,
+and open **Deployment policies** (`/console/policies`). Edit the rule lists
+and deployment limit, choose **Preview changes**, then review the added and
+removed rules before saving. If someone saves a newer revision while you edit,
+reload the policy and prepare your changes against the new revision.
+
+The JSON API uses the same Console session. Send `Accept: application/json`
+to `GET /console/policies` to read the rule lists, `revision`, and
+`max_deploys_per_hour`. For both `POST /console/policies/preview` and
+`POST /console/policies`, send a same-origin JSON request with the session's
+`X-CSRF-Token` header. The body contains the rule lists, the desired
+`max_deploys_per_hour` (1–1000), and `expect_revision` from the last read.
+Use revision `0` for the first policy. Both endpoints return the revision and
+limit before and after the edit, plus added and removed rule keys. The preview
+leaves the policy and audit journal unchanged. A stale revision returns HTTP
+`409`. Each successful save commits the policy and its `deploy.policy_set`
+audit record together.
+
+## Setting the policy from the server CLI
 
 Run on the server host, with the database the server uses:
 

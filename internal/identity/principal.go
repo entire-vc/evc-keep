@@ -26,7 +26,9 @@ type Principal struct {
 	// database round trip. Authorization against it (beyond what
 	// [Repo.EffectiveAgentPermissions] already does for agents) belongs to
 	// whatever package owns the resource being checked.
-	Scope string
+	Scope              string
+	IntegrationProfile IntegrationProfile
+	TokenID            uuid.UUID
 }
 
 type principalCtxKey struct{}

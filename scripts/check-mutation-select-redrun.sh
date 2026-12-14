@@ -123,7 +123,7 @@ cut $G 's#return every, "no selector answer"#return [], "no selector answer"#' "
 cut $G 's#out\["rules"\] = \[\{"when": "on_success"\}\]#out["rules"] = [{"when": "manual"}]#' "generator: child jobs keep a manual rule"
 cut $G 's#            needs\.append\(\{"pipeline": "\$PARENT_PIPELINE_ID", "job": dep\}\)\n#            pass\n#' "generator: parent artifacts dropped"
 cut $M 's#^path Dockerfile -> inert\n##m' "map: the root Dockerfile is no longer inert"
-cut $M 's#^path api/openapi\.yaml -> inert\n##m' "map: api/openapi.yaml is no longer inert"
+cut $M 's#^path api/openapi\.yaml -> script bb-decision#path api/openapi.yaml -> inert#m' "map: deployment contract no longer selects BB decision checks"
 cut $M 's#^path Dockerfile -> inert#path **/Dockerfile -> inert#m' "map: every Dockerfile is inert, not only the root one"
 cut $S 's#r"\^scripts/mutation-range\\\.py\$",##' "selector: the batch range no longer selects everything"
 R=scripts/mutation-range.py

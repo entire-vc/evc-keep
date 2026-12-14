@@ -40,6 +40,4 @@ also let us know so we can track and mitigate on our side.
 
 ## Supported versions
 
-This project is pre-alpha: there are no tagged releases yet, and only
-the `main` branch is supported. This section will list supported
-release lines once versioned releases begin.
+The `main` branch and the latest release receive security fixes.

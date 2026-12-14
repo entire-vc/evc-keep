@@ -491,9 +491,12 @@ func TestRequireAuthNotReadyNeverLeaksTokenToLog(t *testing.T) {
 // own responseTypes fails the scan — so a new exported struct is always
 // forced into one list or the other, never silently skipped.
 var nonResponseTypes = map[string]string{
-	"Repo":        "internal storage handle carrying a *pgxpool.Pool; never constructed as a response and never serialized",
-	"Token":       "holds a token's text behind an unexported pointer and renders [REDACTED] under every fmt verb, text/JSON encoding and slog value — see TestTokenValueNeverRendersAsItself",
-	"IssueResult": "this package's own internal bookkeeping shape (see its own doc) — refuses to serialize at all, see TestIssueResultNeverLeaksThroughJSONLogOrFormat",
+	"DeviceService": "internal database and issuer handles; never serialized as a response",
+	"ConsoleOIDC":   "host-managed public client settings; internal storage shape, never constructed as an API response",
+	"Repo":          "internal storage handle carrying a *pgxpool.Pool; never constructed as a response and never serialized",
+	"Token":         "holds a token's text behind an unexported pointer and renders [REDACTED] under every fmt verb, text/JSON encoding and slog value — see TestTokenValueNeverRendersAsItself",
+	"IssueResult":   "this package's own internal bookkeeping shape (see its own doc) — refuses to serialize at all, see TestIssueResultNeverLeaksThroughJSONLogOrFormat",
+	"RecoveryCodes": "holds recovery codes behind an unexported pointer and renders [REDACTED] under every fmt verb, text/JSON encoding and slog value — see TestRecoveryCodesNeverLeakThroughFormatJSONOrLog",
 }
 
 // TestTokenFieldAppearsOnlyOnIssueResponse is test (checked at the level of
@@ -517,6 +520,19 @@ func TestTokenFieldAppearsOnlyOnIssueResponse(t *testing.T) {
 		Principal{},
 		IssueParams{},
 		Session{},
+		OrgAdminChange{}, // printed by keep-server org-admin as role names only
+		OrgMember{},
+		OrgMemberSettings{},
+		DeviceStart{},
+		DevicePoll{},
+		DeviceConnectView{},
+		DeviceConnectChoice{},
+		DeviceConnectDecision{},
+		IntegrationHostMapping{},
+		IntegrationMappingChoice{},
+		IntegrationMappingDecision{},
+		IntegrationMappingRunner{},
+		IntegrationMappingPreview{},
 	}
 	scanned := map[string]bool{}
 	for _, v := range responseTypes {

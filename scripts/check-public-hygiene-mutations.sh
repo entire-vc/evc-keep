@@ -152,8 +152,8 @@ pmut parent-template-anchor "${T}red_text_before_the_template" \
 pmut parent-template-ref "${T}red_text_before_the_branch_name" \
 	'ms_ref=${ms_subj#"$ms_pre"}' 'ms_ref=${ms_subj##* }'
 pmut source-exact "${T}red_source_template_with_text_after" \
-	'if [ "$ms_subj" = "$(printf "$ms_tpl" "$ms_src")" ]; then' \
-	'if [ "${ms_subj#"$(printf "$ms_tpl" "$ms_src")"}" != "$ms_subj" ]; then'
+	'if [ "$ms_subj" = "$(printf "$ms_tpl" "$ms_base" "$ms_src")" ]; then' \
+	'if [ "${ms_subj#"$(printf "$ms_tpl" "$ms_base" "$ms_src")"}" != "$ms_subj" ]; then'
 # Errors excuse nothing.
 pmut parent-request-error-accept "${T}red_api_error ${T}red_api_unreachable ${T}red_api_timeout" \
 	'		mp_reason="the merge request lookup failed (curl exit $mp_cs)"
@@ -172,6 +172,35 @@ pmut parent-proof-noop "${T}red_parent_opened ${T}red_fake_merge_outside_the_par
 	'if merged_parent "$ms_ref" "$ms_commit"; then' 'if :; then'
 pmut parent-report "${T}green_remote_tracking_template" \
 	'echo "commit $rm_short: $ms_note" >&2' ':'
+# Merged parent merged in (parent_into): each condition, then the whole proof.
+pmut parent-into-two-parents "${T}red_parent_into_three_parents" \
+	'if [ "$pi_parents" -ne 2 ]; then' 'if [ "$pi_parents" -lt 2 ]; then'
+pmut parent-into-source-exact "${T}red_parent_into_another_branch ${T}red_parent_into_source_with_text_after" \
+	'	[ "$pi_into" = "$CI_MERGE_REQUEST_SOURCE_BRANCH_NAME" ]; then' '	true; then'
+pmut parent-into-dest-proof "${T}red_parent_into_another_branch ${T}red_parent_into_middle_opened ${T}red_parent_into_middle_head_lacks_the_merge" \
+	'elif merged_parent "$pi_into" "$pi_commit"; then' 'elif :; then'
+pmut parent-into-from-proof "${T}red_parent_into_parent_opened ${T}red_parent_into_merged_in_side_outside_the_parent ${T}red_parent_into_parent_squash_not_in_base" \
+	'if ! merged_parent "$pi_from" "$pi_in"; then' 'if false; then'
+pmut parent-into-merged-in-side "${T}green_parent_into_source_remote_template" \
+	'"$pi_commit^2^{commit}"' '"$pi_commit^1^{commit}"'
+pmut parent-into-either-parent "${T}red_parent_into_parents_swapped" \
+	'if ! merged_parent "$pi_from" "$pi_in"; then' \
+	'if ! { merged_parent "$pi_from" "$pi_in" || merged_parent "$pi_from" "$(git rev-parse "$pi_commit^1")"; }; then'
+pmut parent-into-greedy-into "${T}red_parent_into_second_into_hides_text" \
+	'pi_into=${pi_rest#*"'"'"' into "}' 'pi_into=${pi_rest##*"'"'"' into "}' \
+	'pi_from=${pi_rest%%"'"'"' into "*}' 'pi_from=${pi_rest%"'"'"' into "*}'
+pmut parent-into-merged-in-unread "${T}green_parent_into_source_remote_template" \
+	'if ! pi_in=$(git rev-parse --verify -q "$pi_commit^2^{commit}" 2>/dev/null); then' 'pi_in=; if false; then'
+pmut parent-into-proof-noop "${T}red_parent_into_parent_opened ${T}red_parent_into_merged_in_side_outside_the_parent" \
+	'if ! pi_in=$(git rev-parse --verify -q "$pi_commit^2^{commit}" 2>/dev/null); then' 'if false; then' \
+	'if ! merged_parent "$pi_from" "$pi_in"; then' 'if false; then'
+pmut parent-into-quoted "${T}green_parent_into_source_quoted_template" \
+	'			pi_q="'"'"'" pi_into=${pi_into#"'"'"'"} pi_into=${pi_into%"'"'"'"} ;;' '			: ;;'
+pmut parent-into-call "${T}green_parent_into_source_remote_template ${T}green_parent_into_merged_middle" \
+	'		parent_into "$ms_subj" "$ms_parents" "$ms_commit"' '		:'
+pmut parent-into-report "${T}green_parent_into_source_remote_template" \
+	'	ms_note="default merge subject of merged parent !$mp_iid into $pi_dest_note, branch names not checked"' \
+	'	ms_note='"''"
 
 if mutation_apply_only; then
 	# The probes below plant inputs in a scratch repository; no source edit.
@@ -206,7 +235,7 @@ fresh() {
 	# so a probe writes a handful of files instead of a whole repository.
 	# `-c gc.auto=0` on every commit: `git commit` can fork a detached
 	# `git gc --auto` that keeps writing into .git/objects after it returns
-	# (seen live in CI job 98319, MR !48, pipeline #6334).
+	# (seen live in an earlier CI pipeline during rapid scratch commits).
 	mutation_snapshot "$work/tree" tracked
 	if [ -z "${fresh_base:-}" ]; then
 		(cd "$work/tree" && git init -q && git add -A &&
@@ -303,6 +332,10 @@ expect "wave label glued to a digit is allowed" pass pkg/secret/zz_probe.go "// 
 expect "wave label glued to a Test prefix" fail pkg/secret/zz_probe.go "func Test${w}1_2(t *testing.T) {}"
 expect "wave label in a string" fail pkg/secret/zz_probe.go "var s = \"$wave\""
 expect "W<n>_<n> with a glued capital letter is allowed" pass pkg/secret/zz_probe.go "// A${w}1_2x"
+wl=w
+expect "lowercase wave label" fail pkg/secret/zz_probe.go "// see ${wl}1.2"
+expect "lowercase wave label with underscore" fail pkg/secret/zz_probe.go "func Test_${wl}1_2(t *testing.T) {}"
+expect "lowercase wave label glued to a digit is allowed" pass pkg/secret/zz_probe.go "// 1${wl}1.2x"
 
 # A marker in the PATH must not excuse Cyrillic in the CONTENT.
 expect "marker in the path does not excuse Cyrillic content" fail "pkg/secret/public-hygiene:allow.go" "// $cyr"
@@ -507,6 +540,12 @@ dexpect "deny-listed word in a file name, other case" fail "internal/api/Zebra""
 printf '%s.%s\n' qu ll >"$work/deny-re"
 dlist=$work/deny-re
 dexpect "deny-list word with a dot is not a pattern" pass internal/api/zz_probe.go "// $sw"
+printf 'alpha/beta\n/gamma/delta\nfoo.bar\n.baz.qux\n' >"$work/deny-path"
+dlist=$work/deny-path
+dexpect "deny-list token with slash" fail internal/api/zz_probe.go "// see ~/dir/alpha/beta/run.sh"
+dexpect "deny-list token with leading slash" fail internal/api/zz_probe.go "// see ~/dir/gamma/delta/run.sh"
+dexpect "deny-list token with dot" fail internal/api/zz_probe.go "// https://mesh.foo.bar/path"
+dexpect "deny-list token with leading dot" fail internal/api/zz_probe.go "// https://sub.baz.qux/path"
 dlist=$work/deny
 
 # A failing lookup must say so, never read as "no hit": a git wrapper fails

@@ -30,7 +30,7 @@ mutations = [
     ('key-domain-exact', 'pkg/runnerproto/value.go', 'pkg/runnerproto', 'TestFingerprintEnvelopeDomain', 'keep/fingerprint-key/v1', 'keep/fingerprint-key/v0'),
     ('signing-id-compat', 'pkg/runnerproto/sign.go', 'pkg/runnerproto', 'TestSigningKeyIDEnrollmentCompatibility', '^[a-z0-9][a-z0-9_-]{0,63}$', '^[a-z0-9][a-z0-9-]{0,63}$'),
     ('signing-id-invalid', 'pkg/runnerproto/sign.go', 'pkg/runnerproto', 'TestSigningKeyIDEnrollmentCompatibility', '!signingKeyIDRe.MatchString(s.KeyID)', '(false && !signingKeyIDRe.MatchString(s.KeyID))'),
-    ('registered-recipient', 'internal/dispatch/dispatch.go', 'internal/dispatch', 'TestMaterialUsesRegisteredRecipient', 'return tx, d.HPKEPublicKey, nil', '_ = d; return tx, make([]byte, 32), nil'),
+    ('registered-recipient', 'internal/dispatch/dispatch.go', 'internal/dispatch', 'TestMaterialUsesRegisteredRecipient', 'return tx, d, nil', 'd.HPKEPublicKey = make([]byte, 32); return tx, d, nil'),
     ('result-migration-up', 'internal/store/migrations/00017_deployment_result.sql', 'internal/store', 'TestDeploymentResultMigrationPreservesHistory', "'deploy.policy_decision','deploy.result'", "'deploy.policy_decision'"),
     ('result-migration-history', 'internal/store/migrations/00017_deployment_result.sql', 'internal/store', 'TestDeploymentResultMigrationPreservesHistory', ')) NOT VALID;', '));'),
     ('result-migration-down', 'internal/store/migrations/00017_deployment_result.sql', 'internal/store', 'TestDeploymentResultMigrationPreservesHistory', "'deploy.requested','deploy.policy_decision')) NOT VALID", "'deploy.requested','deploy.policy_decision','deploy.result')) NOT VALID"),
@@ -41,6 +41,7 @@ mutations = [
     ('signing-sealer-pool', 'internal/builtin/orgpki/sign_job.go', 'internal/builtin/orgpki', 'TestSignJobUsesHeldConnection', 'r.sealer.WithStore(builtin.NewTransactionKeyStore(tx)).Open(', 'r.sealer.WithStore(builtin.NewKeyStore(r.db)).Open('),
     ('catalog-revocation', 'internal/builtin/local_delivery.go', 'internal/builtin', 'TestLocalDeliveryUsesFrozenReference', 'FOR SHARE OF s,st,v', ''),
     ('audit-atomic', 'internal/dispatch/dispatch.go', 'internal/dispatch', 'TestResultAuditFailureRollsBackWithoutLeak', 'if err != nil { // result audit must commit with the state', 'if false { // result audit must commit with the state'),
+    ('material-audit-atomic', 'internal/dispatch/dispatch.go', 'internal/dispatch', 'TestMaterialAuditFailureRollsBackWithoutLeak', 'if err != nil { // material audit must commit with issuance', 'if false { // material audit must commit with issuance'),
     ('result-binding', 'internal/dispatch/dispatch.go', 'internal/dispatch', 'TestResultRejectsUnboundMetadata', 'if !resultMatchesJob(result, snap.Job) {', 'if false {'),
     ('key-domain', 'pkg/runnerproto/value.go', 'pkg/runnerproto', 'TestFingerprintEnvelopeCannotSwapWithValue', 'return append([]byte("keep/fingerprint-key/v1\\x00"), Info(j)...)', 'return Info(j)'),
     ('closed-request', 'pkg/runnerproto/value_request.go', 'pkg/runnerproto', 'TestDecodeValueRequestIsClosed', 'if !exactKeys(', 'if false && !exactKeys('),
@@ -50,6 +51,7 @@ mutations = [
     ('key-liveness', 'internal/builtin/delivery.go', 'internal/builtin', 'TestExternalRunnerMaterialHasKeyOnly', 'if _, err := fingerprint.Compute(key, secret.Value{}); err != nil {', 'if _, err := fingerprint.Compute(key, secret.Value{}); false && err != nil {'),
     ('frozen-owner', 'internal/builtin/local_delivery.go', 'internal/builtin', 'TestLocalDeliveryUsesFrozenReference', 'owner != s.OwnerScope', '(owner != s.OwnerScope && false)'),
     ('one-issuance', 'internal/dispatch/dispatch.go', 'internal/dispatch', 'TestMaterialConcurrentOneWinner', 'AND material_issued_at IS NULL', ''),
+    ('exec-pair-material-host', 'internal/dispatch/dispatch.go', 'internal/dispatch', 'TestMaterialExecVersionPair', 'if snap.Job.Exec.HasVersionPair() && !s.versionPairs.Allows', 'if false && snap.Job.Exec.HasVersionPair() && !s.versionPairs.Allows'),
     ('current-certificate', 'internal/dispatch/dispatch.go', 'internal/dispatch', 'TestMaterialRejectsWrongPeerAndState', 'cert_serial=$3', '($3::text IS NOT NULL)'),
     ('job-expiry', 'internal/dispatch/dispatch.go', 'internal/dispatch', 'TestMaterialExpiredJobAndBackendFailure', 'AND expires_at>clock_timestamp()', ''),
     ('terminal-result', 'internal/dispatch/dispatch.go', 'internal/dispatch', 'TestTerminalResultIsImmutable',  'if state == "completed" || state == "failed" { // terminal results only acknowledge exact retries', 'if false { // terminal results only acknowledge exact retries' ),
@@ -93,7 +95,7 @@ for name, filename, directory, test, before, after in mutations:
         target.write_text(source)
 if apply_only:
     sys.exit(0)
-baseline_run = '^Test(DeploymentResultMigration|RunnerMaterial|ExternalRunnerMaterial|LocalDelivery|SignJob|FingerprintEnvelope|SigningKeyID|DecodeValueRequest|PollClaims|MaterialUses|MaterialConcurrent|MaterialRejects|MaterialExpired|TerminalResult|ResultAudit|ResultRejects|ResultRetries|RunnerJobHTTP|StatusRecorder)'
+baseline_run = '^Test(DeploymentResultMigration|RunnerMaterial|ExternalRunnerMaterial|LocalDelivery|SignJob|FingerprintEnvelope|SigningKeyID|DecodeValueRequest|PollClaims|MaterialUses|MaterialConcurrent|MaterialRejects|MaterialExpired|MaterialExecVersionPair|MaterialAudit|MaterialWrites|TerminalResult|ResultAudit|ResultRejects|ResultRetries|RunnerJobHTTP|StatusRecorder)'
 baseline_packages = ['./internal/store', './internal/dispatch', './internal/builtin', './internal/builtin/orgpki', './internal/api', './pkg/runnerproto']
 
 def baseline_failure(package, cls, ev, names):

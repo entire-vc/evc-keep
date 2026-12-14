@@ -39,8 +39,9 @@ type DiscoveryRoot struct {
 type DiscoveryRule struct {
 	Glob string `json:"glob"`
 	Kind string `json:"kind"`
-	// Names are variable names, or exact dotted fields for yaml-scalar. YAML
-	// findings keep the whole field so different branches cannot collide.
+	// Names are variable names, or exact dotted fields for yaml-scalar, a
+	// [name=value] list selector included. YAML findings keep the whole
+	// field so different branches or list elements cannot collide.
 	Names []string `json:"names"`
 }
 
@@ -118,7 +119,7 @@ func (d DiscoveryPolicy) validate(agentUIDs []int64, uidShared bool) error {
 			for _, n := range rule.Names {
 				valid := envFieldRe.MatchString(n)
 				if rule.Kind == string(TargetYAMLScalar) {
-					valid = len(n) <= 256 && keyFieldRe.MatchString(n)
+					valid = len(n) <= 256 && yamlFieldRe.MatchString(n)
 				}
 				if !valid || names[n] {
 					return bad("name %q is malformed or repeated", n)

@@ -78,10 +78,11 @@ type Approval struct {
 	Status      string // requested, approved, rejected, expired
 	BindingHash string // hex
 	RequesterID string
+	ConsoleOnly bool
 	ExpiresAt   time.Time
 	SecretName  string
 	Class       string
-	Kind        string // what is asked: deploy, exec, rotate or adopt
+	Kind        string // what is asked: deploy, exec, rotate, adopt or retire
 	RequestID   string
 	Scope       tenancy.Scope // the secret's catalog scope, where the right to approve is checked
 }
@@ -150,12 +151,13 @@ type Settlement struct {
 
 // Service is the confirmation backend.
 type Service struct {
-	store     Store
-	approvals Approvals
-	approvers Approvers
-	cards     gatecard.Cards
-	log       *slog.Logger
-	now       func() time.Time
+	store      Store
+	approvals  Approvals
+	approvers  Approvers
+	cards      gatecard.Cards
+	log        *slog.Logger
+	now        func() time.Time
+	consoleURL string
 }
 
 // New returns a Service. cards may be nil when the service only receives
@@ -171,6 +173,12 @@ func New(store Store, approvals Approvals, cards gatecard.Cards, log *slog.Logge
 // decides nothing: each answer is ErrUnavailable.
 func (s *Service) WithApprovers(a Approvers) *Service {
 	s.approvers = a
+	return s
+}
+
+// WithConsoleURL sets the configured public Keep URL used by notifications.
+func (s *Service) WithConsoleURL(u string) *Service {
+	s.consoleURL = strings.TrimRight(u, "/")
 	return s
 }
 
@@ -198,6 +206,10 @@ func (s *Service) Open(ctx context.Context, in OpenInput) (uuid.UUID, error) {
 	}
 	if a.Status != "requested" || !a.ExpiresAt.After(s.now()) {
 		return uuid.Nil, ErrExpired
+	}
+	// Console-only requests are notified by OpenTx, never opened as a gate.
+	if a.ConsoleOnly {
+		return uuid.Nil, ErrNotExecutable
 	}
 	raw, err := hex.DecodeString(a.BindingHash)
 	if err != nil || len(raw) != 32 {

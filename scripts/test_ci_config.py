@@ -28,10 +28,11 @@ MUTATIONS = {"public-hygiene", "execpolicy", "sealer", "fingerprint", "runnerpro
              "identity", "loghygiene", "identity-attack", "builtin", "tenancy", "targets",
              "audit", "keep-cli", "health", "deploy", "loop", "deployment", "runner-enroll", "discovery",
              "providertest", "carriers", "dispatch", "deploy-api", "approvals", "execrun", "mcp", "rotation", "rotate-audit",
-             "rotation-wiring",
+             "rotation-wiring", "rotation-history",
              "carrier-verify", "pgscratch", "mesh", "mesh-ui", "meshgate", "mesh-hierarchy", "mesh-metadata",
              "keylevel-reconcile", "mesh-plugin", "mesh-rotation-e2e", "bootstrap-org",
-             "lanepoller", "listening", "console-exec-predicate", "transfer", "transfer-profile", "upgrade-rollback"}
+             "lanepoller", "listening", "console-exec-predicate", "transfer", "transfer-profile", "upgrade-rollback",
+             "oidc", "resolve-callers", "bb-profile", "bb-device", "bb-device-connect", "bb-decision"}
 # The mutation batch (a schedule on main every 4 hours) runs only the jobs
 # check_mutation_batch names: every other job opens its rules with this one.
 BATCH_IF = '$KEEP_MUTATION_BATCH == "true"'
@@ -44,17 +45,21 @@ MAIN_PUSH_IF = '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_PIPELINE_SOURCE =
 MR_IF = '$CI_PIPELINE_SOURCE == "merge_request_event"'
 SCHEDULE_IF = '$CI_PIPELINE_SOURCE == "schedule"'
 TAG_IF = "$CI_COMMIT_TAG"
-# The one rule list of every mutation job (owner decision of 16.11.2026: one
-# pass, at night): the nightly schedule and nothing else. Not on a merge
+# The one rule list of every mutation job (scheduled nightly, one pass at
+# night): the nightly schedule and nothing else. Not on a merge
 # request, the push to the default branch, a release tag, or a web, api or
 # trigger pipeline; the batch runs its own child (scripts/generate-mutation-pipeline.py).
 MUTATION_RULES = [BATCH_NEVER, {"if": SCHEDULE_IF}]
 # The intake browser suites run on their own keep-intake runner, under the same rules.
 INTAKE_MUTATIONS = "intake-browser-mutations"
+# Console sign-in browser mutants: split out of INTAKE_MUTATIONS (30m budget),
+# same image and keep-intake runner, its own resource group and timeout.
+CONSOLE_LOGIN_MUTATIONS = "console-login-browser-mutations"
+BROWSER_MUTATIONS = (INTAKE_MUTATIONS, CONSOLE_LOGIN_MUTATIONS)
 # The mutation batch: its range job, the trigger of its child pipeline, and the
 # job that keeps the commit the post-review jobs last passed on.
 RANGE_JOB, BATCH_TRIGGER, GREEN_JOB = "mutation-range", "mutations-batch", "mutation-green"
-# Owner decision of 13.11.2026: a merge request pipeline holds no mutation job and
+# Scheduled policy: a merge request pipeline holds no mutation job and
 # no mutation child pipeline. These four jobs once carried the merge request's
 # selection (c74493c); none of them may exist again, in any pipeline.
 REMOVED_MR_MUTATION_JOBS = ("mutation-range-mr", "start-mutations", "mutations-mr", "mutations-mr-check")
@@ -84,8 +89,8 @@ def check_mutations_never_on_mr(config):
     nightly schedule, absent everywhere else; none is filtered by changed paths."""
     assert config[".mutation-rules"]["rules"] == MUTATION_RULES, config[".mutation-rules"]["rules"]
     assert ".mutation-schedule-rules" not in config, "a second mutation rule anchor is back"
-    for name in sorted(MUTATIONS) + ["netns-mutation-run", INTAKE_MUTATIONS]:
-        job = config[name if name in ("netns-mutation-run", INTAKE_MUTATIONS) else name + "-mutations"]
+    for name in sorted(MUTATIONS) + ["netns-mutation-run", *BROWSER_MUTATIONS]:
+        job = config[name if name in ("netns-mutation-run", *BROWSER_MUTATIONS) else name + "-mutations"]
         assert job["rules"] == MUTATION_RULES, (name, job["rules"])
         assert job.get("when", "on_success") == "on_success", name
         assert job.get("allow_failure", False) is False, name
@@ -338,12 +343,12 @@ NON_SCHEDULE_CONTEXTS = {
 
 
 def check_mutations_only_in_schedule(config):
-    """Owner decision of 16.11.2026: mutation suites run once a night. No pipeline
+    """Mutation suites run once a night. No pipeline
     but the schedule holds a job on the keep-mutations runner, a job running a
     check-*-mutations.sh script, or any mutation job; the schedule holds every one.
     (The hand-started batch is pinned by check_mutation_batch.)"""
     every = every_mutation_job(config)
-    assert len(every) > 40 and INTAKE_MUTATIONS in every and "netns-mutation-run" in every, sorted(every)
+    assert len(every) > 40 and set(BROWSER_MUTATIONS) <= every and "netns-mutation-run" in every, sorted(every)
     for label, context in NON_SCHEDULE_CONTEXTS.items():
         jobs = pipeline_jobs(config, context)
         assert jobs is not None, label
@@ -518,8 +523,8 @@ def check_mutation_fan_out_cap(config):
             continue
         if job.get("tags") == ["keep-netns"]:  # its own privileged runner, not the shared queue
             continue
-        if name == INTAKE_MUTATIONS:  # the one-slot keep-intake runner: a group of its own
-            assert job.get("tags") == ["keep-intake"] and job.get("resource_group") == "keep-intake-browser-mutations", name
+        if name in BROWSER_MUTATIONS:  # the one-slot keep-intake runner: a group of its own each
+            assert job.get("tags") == ["keep-intake"] and job.get("resource_group") == "keep-" + name, name
             continue
         if name == ROTATION_E2E_MUTATIONS:  # the docker+burst runners, one at a time with the e2e
             assert job.get("resource_group") == HEAVY_GROUPS["mesh-rotation-e2e"], (name, job.get("resource_group"))
@@ -575,12 +580,13 @@ def check_mutation_runner(config):
             continue
         tags = job.get("tags", [])
         if name in MUTATION_RUNNER_JOBS or (job.get("stage") == "post-review" and name not in (
-                "netns-mutation-run", INTAKE_MUTATIONS, ROTATION_E2E_MUTATIONS) + TRIGGERS):
+                "netns-mutation-run", *BROWSER_MUTATIONS, ROTATION_E2E_MUTATIONS) + TRIGGERS):
             assert tags == MUTATION_RUNNER_TAGS, name
         else:
             assert "keep-mutations" not in tags, name
     assert config["netns-mutation-run"]["tags"] == ["keep-netns"]
-    assert config[INTAKE_MUTATIONS]["tags"] == ["keep-intake"]
+    for name in BROWSER_MUTATIONS:
+        assert config[name]["tags"] == ["keep-intake"], name
     assert not any("tags" in config[n] for n in TRIGGERS)
     assert config["default"]["tags"] == ["docker"]
     assert config["mesh-rotation-e2e"]["tags"] == config[ROTATION_E2E_MUTATIONS]["tags"] == ["docker", "ci-burst"]
@@ -643,6 +649,42 @@ def check_mesh_mutations_limits(config):
     assert job["parallel"] == 2 and job["timeout"] == "35m", (job["parallel"], job["timeout"])
     assert ("MUTATION_SHARD_INDEX=$CI_NODE_INDEX MUTATION_SHARD_TOTAL=$CI_NODE_TOTAL "
             "timeout -k 10s 30m ./scripts/check-mesh-mutations.sh") in job["script"], job["script"]
+
+
+def check_rotation_mutations_limits(config):
+    """rotation-mutations: 12 shards (the pool cap) of 13 mutants. A shard ran
+    ~17 min on a normal night and ~25 min projected on the runner of nightly
+    38818, 1.8x slower across every suite (each shard killed at 19 min, exit
+    137). 35 m keeps a normal night at ~47% of the script limit (p95 <= 60%)
+    and absorbs a slowdown up to ~2.1x (1.8x lands at ~85%); past 60% on a
+    normal night the mutants get cheaper, the limit is not raised again. The
+    job timeout leaves 5 m for setup and cleanup."""
+    job = config["rotation-mutations"]
+    assert job["parallel"] == 12 and job["timeout"] == "40m", (job["parallel"], job["timeout"])
+    assert job["script"] == [
+        "MUTATION_SHARD_INDEX=$CI_NODE_INDEX MUTATION_SHARD_TOTAL=$CI_NODE_TOTAL "
+        "timeout -k 10s 35m ./scripts/check-rotation-mutations.sh"], job["script"]
+
+
+RESOLVE_CALLERS = ["./scripts/check-resolve-callers.sh",
+                   "timeout -k 10s 8m ./scripts/check-resolve-callers-mutations.sh"]
+
+
+def check_resolve_callers_job(config):
+    """The one-reader guard of ResolveSecret runs once per pipeline in a job of
+    its own, never inside a mesh-mutations shard: there a slow shard's job
+    timeout cut it off mid-run and the log read as a false guard FAIL."""
+    for name, job in config.items():
+        if isinstance(job, dict) and name != "resolve-callers-mutations":
+            lines = [str(l) for k in ("before_script", "script") for l in job.get(k) or []]
+            assert not [l for l in lines if "resolve-callers" in l], (name, lines)
+    assert "resolve-callers-mutations" in config, "resolve-callers-mutations is missing"
+    job = config["resolve-callers-mutations"]
+    assert job["script"] == RESOLVE_CALLERS, job["script"]
+    assert job["timeout"] == "10m", job.get("timeout")
+    assert "parallel" not in job and "services" not in job, job
+    assert job["rules"] == MUTATION_RULES and job["stage"] == "post-review", job
+    assert job["tags"] == ["keep-mutations"], job.get("tags")
 
 
 MUTATION_RUNNER_ANCHOR = "tags: &mutation-runner [keep-mutations]"
@@ -754,19 +796,7 @@ def check_config(config, driver):
     assert scope["rules"] == [
         {"if": '$CI_PIPELINE_SOURCE == "merge_request_event"'},
         {"if": "$CI_COMMIT_BRANCH"}]
-    workflow = config["workflow"]
-    assert workflow["rules"][0] == {"if": BATCH_IF + " && $CI_COMMIT_BRANCH",
-                                    "variables": {"KEEP_PIPELINE_NAME": "mutation-batch"},
-                                    "auto_cancel": {"on_new_commit": "none"}}
-    main, _, mr = workflow["rules"][1:4]
-    assert main["if"] == "$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH"
-    assert main["auto_cancel"]["on_new_commit"] == "none"
-    assert mr["if"] == '$CI_PIPELINE_SOURCE == "merge_request_event"'
-    assert mr["auto_cancel"]["on_new_commit"] == "interruptible"
-    assert workflow["rules"][4] == {
-        "if": '$CI_COMMIT_BRANCH && $CI_PIPELINE_SOURCE == "push"', "when": "never"}
-    assert workflow["rules"][5:] == [{"if": "$CI_COMMIT_BRANCH"},
-                                     {"if": TAG_IF, "auto_cancel": {"on_new_commit": "none"}}]
+    check_workflow_admission(config)
     check_branch_secret_scan(config)
     trigger = config["full-tests"]
     assert trigger["trigger"]["strategy"] == "depend"
@@ -787,7 +817,7 @@ def check_config(config, driver):
     check_rotation_testbed_mesh_job(config)
     assert "full-tests.generated.yml" in generator["artifacts"]["paths"]
     assert {name.removesuffix("-mutations") for name in config
-            if name.endswith("-mutations") and name != INTAKE_MUTATIONS} == MUTATIONS
+            if name.endswith("-mutations") and name not in BROWSER_MUTATIONS} == MUTATIONS
     for name in MUTATIONS:
         assert config[name + "-mutations"].get("allow_failure", False) is False
     check_mutations_never_on_mr(config)
@@ -804,6 +834,8 @@ def check_config(config, driver):
     check_mutation_runner(config)
     check_mesh_plugin_mutations(config)
     check_mesh_mutations_limits(config)
+    check_rotation_mutations_limits(config)
+    check_resolve_callers_job(config)
     check_filter_has_python(config, filter_drivers())
     capture = config["providertest-mutations"]
     assert capture["stage"] == "post-review"
@@ -855,12 +887,13 @@ SELFTESTS = [
     "python3 scripts/test_release_nightly_gate.py",
     "python3 scripts/test_quickstart_output_leak.py",
     "python3 scripts/test_public_hygiene_merged_parent.py",
+    "python3 scripts/test_rotation_history_mutations.py",
 ]
 SELFTESTS_APK = "apk add --no-cache bash git python3 py3-yaml perl tar curl jq"
 # Go sources test_mutation_shards.py copies for the identity-attack suite.
 IDENTITY_ATTACK_SOURCES = [
     "internal/identity/" + name for name in
-    ("token.go", "repo.go", "middleware.go", "rights.go", "principal.go")] + [
+    ("token.go", "repo.go", "middleware.go", "rights.go", "principal.go", "integration.go")] + [
     "internal/obs/obs.go", "internal/testutil/canary/canary.go",
     "test/security/identity_attack_test.go"]
 
@@ -937,7 +970,7 @@ def check_selftests_job(config):
                      "dispatch_baseline", "mutation_select", "mutation_select_redrun",
                      "intake_hpke_mutant", "upgrade_rollback_output",
                      "driver_output_leak", "release_nightly_gate", "quickstart_output_leak",
-                     "public_hygiene_parent")
+                     "public_hygiene_parent", "rotation_history")
     expected_commands = []
     for name, command in zip(command_names, SELFTESTS, strict=True):
         words = shlex.split(command)
@@ -1221,6 +1254,10 @@ def probe_locations(text):
             paths.add(d + "/zz_boundary_probe.go")
         if head == "crypto_call":
             paths.add(a[3] + "/" + a[4])
+        if head == "probe" and len(a) > 6:
+            paths.add(a[3] + "/" + a[6])
+        if head == "call" and len(a) > 7:
+            paths.add(a[3] + "/" + a[7])
     assert calls > 100, calls
     return paths
 
@@ -1398,29 +1435,31 @@ def check_go_cache(config, child):
 
 
 def rule_matches(expression, context):
-    """Evaluate the `if:` subset this config uses: `&&` of `$A`, `$A == $B`, `$A == "x"`.
+    """Evaluate only conjunctions of variables, equality/inequality and regex literals.
 
-    Anything else raises, so a new operator cannot be silently misread.
+    Unsupported syntax raises instead of silently turning into a truthy variable.
     """
     def value(token):
-        token = token.strip()
         if token.startswith("$"):
             return context.get(token[1:])
-        if len(token) >= 2 and token[0] == token[-1] == '"':
-            return token[1:-1]
-        raise ValueError("unsupported operand: " + token)
+        return token[1:-1]
 
-    for unsupported in ("||", "(", ")", "!=", "=~", "!~"):
-        if unsupported in expression:
-            raise ValueError("unsupported rule expression: " + expression)
+    operand = r'(?:\$[A-Za-z_][A-Za-z_0-9]*|"[^"\n]*")'
+    results = []
     for term in expression.split("&&"):
-        if "==" in term:
-            left, right = term.split("==")
-            if value(left) != value(right):
-                return False
-        elif not value(term):
-            return False
-    return True
+        term = term.strip()
+        regex = re.fullmatch(r'(\$[A-Za-z_][A-Za-z_0-9]*) =~ /([^/\n]+)/', term)
+        comparison = re.fullmatch(f'({operand}) (==|!=) ({operand})', term)
+        if regex:
+            results.append(re.search(regex[2], value(regex[1]) or "") is not None)
+        elif comparison:
+            equal = value(comparison[1]) == value(comparison[3])
+            results.append(equal if comparison[2] == "==" else not equal)
+        elif re.fullmatch(r'\$[A-Za-z_][A-Za-z_0-9]*', term):
+            results.append(bool(value(term)))
+        else:
+            raise ValueError("unsupported rule expression: " + expression)
+    return all(results)
 
 
 def first_rule(rules, context):
@@ -1459,6 +1498,62 @@ MR_AND_SCHEDULE_ONLY = {"mesh-plugin", "mesh-rotation-e2e"}
 MR_ONLY = {"image-auth-deny-mesh"}
 TOPIC = {"CI_DEFAULT_BRANCH": "main", "CI_COMMIT_BRANCH": "topic", "CI_COMMIT_REF_NAME": "topic"}
 MAIN = {"CI_DEFAULT_BRANCH": "main", "CI_COMMIT_BRANCH": "main", "CI_COMMIT_REF_NAME": "main"}
+
+
+HOLD_LABELS = ("hold", "no-automerge", "no-merge", "do-not-merge", "dont-merge",
+               "wip", "blocked", "needs-review", "needs-independent-review")
+MAIN_PUSH_IF = '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_PIPELINE_SOURCE == "push"'
+
+
+def check_workflow_admission(config):
+    """Exercise first-match admission and cancellation, including protected work."""
+    rules = config["workflow"]["rules"]
+    for override in (None, "", "0", "true", "1"):
+        context = MR | {"CI_MERGE_REQUEST_DRAFT": "true", "RUN_DRAFT_CI": override}
+        jobs = pipeline_jobs(config, context)
+        assert (jobs is not None) == (override == "1"), context
+        if jobs is not None:
+            assert SECURITY_JOBS <= jobs, jobs
+        # A batch request cannot bypass an MR deny rule.
+        if override != "1":
+            assert pipeline_jobs(config, context | {"KEEP_MUTATION_BATCH": "true"}) is None
+    for label in HOLD_LABELS:
+        for labels in (label, "ci," + label, label + ",docs", "ci," + label + ",docs"):
+            for extra in ({}, {"CI_MERGE_REQUEST_DRAFT": "true", "RUN_DRAFT_CI": "1"},
+                          {"KEEP_MUTATION_BATCH": "true"}):
+                assert pipeline_jobs(config, MR | {"CI_MERGE_REQUEST_LABELS": labels} | extra) is None, labels
+        for similar in ("prefix-" + label, label + "-suffix"):
+            jobs = pipeline_jobs(config, MR | {"CI_MERGE_REQUEST_LABELS": "ci," + similar + ",docs"})
+            assert jobs is not None and SECURITY_JOBS <= jobs, similar
+    for extra in ({}, {"CI_MERGE_REQUEST_DRAFT": "false"}, {"CI_MERGE_REQUEST_LABELS": ""},
+                  {"CI_MERGE_REQUEST_LABELS": "ci,docs"}):
+        context = MR | extra
+        assert first_rule(rules, context)["auto_cancel"]["on_new_commit"] == "interruptible"
+        assert SECURITY_JOBS <= pipeline_jobs(config, context), context
+    # MR-only variables must not disable the default branch, nightly, batch or tag.
+    stale_mr = {"CI_MERGE_REQUEST_DRAFT": "true", "CI_MERGE_REQUEST_LABELS": "hold"}
+    for branch in (MAIN, TOPIC):
+        for source in ("push", "schedule", "web", "api"):
+            for batch in (False, True):
+                context = branch | {"CI_PIPELINE_SOURCE": source} | stale_mr
+                if batch:
+                    context["KEEP_MUTATION_BATCH"] = "true"
+                if branch == TOPIC and source == "push" and not batch:
+                    assert pipeline_jobs(config, context) is None
+                    continue
+                rule = first_rule(rules, context)
+                expected = ("interruptible" if source == "push" and not batch else
+                            "none" if source == "schedule" or batch or branch == MAIN else "conservative")
+                policy = rule.get("auto_cancel", config["workflow"]["auto_cancel"])["on_new_commit"]
+                assert policy == expected, (context, rule)
+                jobs = pipeline_jobs(config, context)
+                assert jobs is not None and "security-hygiene" in jobs, context
+                if source == "schedule" and not batch:
+                    assert BRANCH_SCAN_JOB in jobs, context
+    for context in (TAG, TAG | {"KEEP_MUTATION_BATCH": "true"}):
+        context = context | stale_mr
+        assert first_rule(rules, context)["auto_cancel"]["on_new_commit"] == "none", context
+        assert "security-hygiene" in pipeline_jobs(config, context), context
 
 
 def effective_job(config, job, seen=()):
@@ -1530,14 +1625,21 @@ def check_mutation_editor_runtime(config):
     (scripts/lib/mutation_snapshot.py, no fallback) has Python before its
     mutation command."""
     jobs = {name + "-mutations" for name in MUTATIONS}
-    jobs |= {"netns-mutation-run", INTAKE_MUTATIONS}
+    jobs |= {"netns-mutation-run", *BROWSER_MUTATIONS}
     for name in sorted(jobs):
         job = effective_job(config, config[name])
         lines = list(map(str, job.get("before_script", [])))
         # The browser image carries Python and verifies its runtime explicitly.
         provisioned = any("python3" in (editor_install_line(line) or ("", []))[1] for line in lines)
-        browser_runtime = name == INTAKE_MUTATIONS and "python3 --version" in "\n".join(lines)
+        browser_runtime = name in BROWSER_MUTATIONS and "python3 --version" in "\n".join(lines)
         assert provisioned or browser_runtime, f"{name}: shared mutation editor needs python3"
+
+
+def check_rotation_history_race_runtime(config):
+    job = effective_job(config, config["rotation-history-mutations"])
+    packages = {package for line in job.get("before_script", [])
+                for package in (editor_install_line(str(line)) or ("", []))[1]}
+    assert "build-base" in packages, "rotation-history-mutations: race baseline needs a C toolchain"
 
 
 def check_mutant_anchors(config, root=ROOT):
@@ -1597,7 +1699,7 @@ def check_branch_push_scope(config):
     full = mr - MR_JOBS
     heavy = {"fmt-vet", "golangci-lint", "full-tests", "w3-stubs", "build"}
     every_mutation = {name + "-mutations" for name in MUTATIONS}
-    post_review = every_mutation | {"netns-mutation-run", INTAKE_MUTATIONS}
+    post_review = every_mutation | {"netns-mutation-run", *BROWSER_MUTATIONS}
     # On an MR no mutation job runs at all.
     assert SECURITY_JOBS | (heavy - every_mutation) <= mr, mr
     assert not mr & post_review, mr & post_review
@@ -1704,17 +1806,25 @@ def check_mutation_batch(config):
     select, trigger, green = (config[n] for n in (RANGE_JOB, BATCH_TRIGGER, GREEN_JOB))
     assert select["stage"] == "test" and select["rules"] == [{"if": BATCH_IF}]
     assert select["variables"]["GIT_DEPTH"] == 0
-    run, fallback = select["script"][0].split(" || ", 1)
+    assert select["script"][0] == "python3 scripts/mutation-batch-admission.py guard-head"
+    run, fallback = select["script"][1].split(" || ", 1)
     assert run == "python3 scripts/mutation-range.py --json mutation-select.json", run
     assert "rm -f mutation-select.json" in fallback and "exit" not in fallback, fallback
-    assert select["script"][1:] == ["python3 scripts/generate-mutation-pipeline.py mutation-select.json "
-                                    "mutations.generated.yml mutation-select.txt"]
-    assert set(select["artifacts"]["paths"]) >= {"mutation-select.json", "mutations.generated.yml"}
+    assert select["script"][2:] == ["python3 scripts/generate-mutation-pipeline.py mutation-select.json "
+                                    "mutations.generated.yml mutation-select.txt",
+                                    "python3 scripts/mutation-batch-admission.py prepare"]
+    assert set(select["artifacts"]["paths"]) >= {"mutation-select.json", "mutations.generated.yml",
+                                               "mutations.full.yml", "mutation-admission-plan.json", "mutation-job-reuse-plan.json"}
+    assert "python3 scripts/test_mutation_batch_admission.py" in config["fmt-vet"]["script"]
+    assert "python3 scripts/test_mutation_batch_policy.py" in config["fmt-vet"]["script"]
+    assert "python3 scripts/test_start_mutation_batch.py" in config["fmt-vet"]["script"]
+    assert "python3 scripts/test_mutation_job_receipt.py" in config["fmt-vet"]["script"]
     assert trigger["stage"] == "post-review" and trigger["rules"] == [{"if": BATCH_IF}]
     assert trigger["needs"] == [{"job": RANGE_JOB, "artifacts": True}, {"job": "fmt-vet", "artifacts": False}]
     assert trigger["trigger"] == {"include": [{"artifact": "mutations.generated.yml", "job": RANGE_JOB}],
                                   "strategy": "depend"}
     assert trigger.get("variables") == {"PARENT_PIPELINE_ID": "$CI_PIPELINE_ID"}
+    assert trigger.get("resource_group") == "keep-mutation-batch-admission"
     for job in (select, trigger, green):
         assert job.get("allow_failure", False) is False and job.get("when", "on_success") == "on_success"
     # .post: it runs only once every other job of the pipeline passed.
@@ -2326,8 +2436,8 @@ class CIConfig(unittest.TestCase):
             "manual anywhere": lambda r: r.append({"when": "manual"}),
             "schedule rule dropped": lambda r: r.pop(),
         }
-        for name in sorted(MUTATIONS) + ["netns-mutation-run", INTAKE_MUTATIONS]:
-            key = name if name in ("netns-mutation-run", INTAKE_MUTATIONS) else name + "-mutations"
+        for name in sorted(MUTATIONS) + ["netns-mutation-run", *BROWSER_MUTATIONS]:
+            key = name if name in ("netns-mutation-run", *BROWSER_MUTATIONS) else name + "-mutations"
             for label, mutate in rule_cases.items():
                 with self.subTest(job=name, mutate=label):
                     broken = copy.deepcopy(self.config)
@@ -2476,6 +2586,11 @@ class CIConfig(unittest.TestCase):
         self.assertEqual(runs(self.config[INTAKE_MUTATIONS]), [
             "./scripts/check-intake-browser-mutations.sh", "./scripts/check-intake-page-mutations.sh",
             "./scripts/check-mesh-ui-browser-mutations.sh"])
+        self.assertEqual(runs(self.config[CONSOLE_LOGIN_MUTATIONS]), [
+            "./scripts/check-console-login-browser-mutations.sh"])
+        # Each suite set under its own budget: the four together outgrew 30m (job 924408).
+        self.assertEqual((self.config[INTAKE_MUTATIONS]["timeout"], self.config[CONSOLE_LOGIN_MUTATIONS]["timeout"]),
+                         ("30m", "20m"))
         broken = copy.deepcopy(child["intake-browser"])
         broken["script"].append("./scripts/check-mesh-ui-browser-mutations.sh")
         self.assertTrue(runs(broken))
@@ -2546,7 +2661,7 @@ class CIConfig(unittest.TestCase):
             check_no_manual_jobs(broken)
 
     def test_merge_request_pipeline_has_no_mutation_job_at_all(self):
-        """The guard of the 13.11.2026 owner decision, stated directly: render the
+        """Enforce the scheduled-only mutation invariant directly: render the
         pipeline of a merge request event and look at every job it contains."""
         jobs = pipeline_jobs(self.config, MR)
         self.assertIsNotNone(jobs)
@@ -2560,13 +2675,12 @@ class CIConfig(unittest.TestCase):
         self.assertIn(ANCHORS_JOB, jobs)
         self.assertNotIn("keep-mutations", effective[ANCHORS_JOB].get("tags") or [])
         self.assertEqual(self.config[MR_BACKTEST]["rules"], [{"if": MR_IF, "when": "manual"}])
-        # The schedule carries every mutation job, a release tag none (owner decision
-        # of 16.11.2026: one pass, at night). The expected set is discovered, not
-        # listed: every job whose effective tags include keep-mutations, whose name
+        # The schedule carries every mutation job, a release tag none (one pass,
+        # at night). The expected set is discovered, not listed: every job whose
         # ends with -mutations, or the netns run; intake-browser-mutations included.
         every = every_mutation_job(self.config)
         self.assertGreater(len(every), 40, every)
-        self.assertIn(INTAKE_MUTATIONS, every)
+        self.assertLessEqual(set(BROWSER_MUTATIONS), every)
         self.assertLessEqual({name + "-mutations" for name in MUTATIONS}, every)
         self.assertEqual(sorted(every - pipeline_jobs(self.config, MAIN | {"CI_PIPELINE_SOURCE": "schedule"})), [])
         self.assertEqual(sorted(every & pipeline_jobs(self.config, TAG)), [])
@@ -2653,6 +2767,8 @@ class CIConfig(unittest.TestCase):
                 c[n].__setitem__("rules", c[n]["rules"] + [{"if": TAG_IF}])
                 for n in ("sealer-mutations", "carriers-mutations")],
             "intake browser suites on the tag": lambda c: c[INTAKE_MUTATIONS].__setitem__(
+                "rules", [BATCH_NEVER, {"when": "on_success"}]),
+            "console sign-in suite on the tag": lambda c: c[CONSOLE_LOGIN_MUTATIONS].__setitem__(
                 "rules", [BATCH_NEVER, {"when": "on_success"}]),
             # YAML aliases share one list: appending to the anchor reaches every job on it.
             "the shared anchor gains the tag": lambda c: c[".mutation-rules"]["rules"].append({"if": TAG_IF}),
@@ -2934,6 +3050,47 @@ class CIConfig(unittest.TestCase):
                 with self.assertRaises(AssertionError):
                     check_config(broken, self.driver)
 
+    def test_rotation_mutations_limits_controls(self):
+        check_config(self.config, self.driver)
+        for name, edit in [
+                ("script 19m", lambda j: j.update(script=[x.replace("35m", "19m") for x in j["script"]])),
+                ("no script timeout", lambda j: j.update(script=[x.replace("timeout -k 10s 35m ", "") for x in j["script"]])),
+                ("job 20m", lambda j: j.update(timeout="20m")),
+                ("parallel 11", lambda j: j.update(parallel=11)),
+                ("parallel 13", lambda j: j.update(parallel=13))]:
+            with self.subTest(name=name):
+                broken = copy.deepcopy(self.config)
+                edit(broken["rotation-mutations"])
+                with self.assertRaises(AssertionError):
+                    check_config(broken, self.driver)
+        # The check itself switched off: the slow-runner limits are unpinned.
+        broken = copy.deepcopy(self.config)
+        broken["rotation-mutations"]["timeout"] = "20m"
+        with self.assertRaises(AssertionError):
+            check_rotation_mutations_limits(broken)
+
+    def test_resolve_callers_job_controls(self):
+        check_config(self.config, self.driver)
+        for name, edit in [
+                ("back in mesh-mutations", lambda c: c["mesh-mutations"]["script"].append(RESOLVE_CALLERS[0])),
+                ("mutations back in mesh-mutations",
+                 lambda c: c["mesh-mutations"]["script"].append("./scripts/check-resolve-callers-mutations.sh")),
+                ("guard dropped", lambda c: c["resolve-callers-mutations"].update(script=RESOLVE_CALLERS[1:])),
+                ("mutations dropped", lambda c: c["resolve-callers-mutations"].update(script=RESOLVE_CALLERS[:1])),
+                ("no-op script", lambda c: c["resolve-callers-mutations"].update(script=[":"])),
+                ("job 35m", lambda c: c["resolve-callers-mutations"].update(timeout="35m")),
+                ("sharded", lambda c: c["resolve-callers-mutations"].update(parallel=2)),
+                ("postgres", lambda c: c["resolve-callers-mutations"].update(services=[{"name": "postgres:17"}])),
+                ("on a merge request", lambda c: c["resolve-callers-mutations"].update(rules=[{"if": MR_IF}])),
+                ("test stage", lambda c: c["resolve-callers-mutations"].update(stage="test")),
+                ("shared runner", lambda c: c["resolve-callers-mutations"].update(tags=["docker"])),
+                ("job gone", lambda c: c.pop("resolve-callers-mutations"))]:
+            with self.subTest(name=name):
+                broken = copy.deepcopy(self.config)
+                edit(broken)
+                with self.assertRaises(AssertionError):
+                    check_config(broken, self.driver)
+
     def test_mesh_plugin_mutations_shard_controls(self):
         check_config(self.config, self.driver)
         for field, value in [("parallel", 1), ("timeout", "15m"), ("script", [":"]),
@@ -3022,7 +3179,7 @@ class CIConfig(unittest.TestCase):
     def test_mutation_editor_runtime_and_missing_dependency_controls(self):
         check_mutation_editor_runtime(self.config)
         jobs = {name + "-mutations" for name in MUTATIONS}
-        for name in sorted(jobs | {"netns-mutation-run", INTAKE_MUTATIONS}):
+        for name in sorted(jobs | {"netns-mutation-run", *BROWSER_MUTATIONS}):
             with self.subTest(name):
                 broken = copy.deepcopy(self.config)
                 broken[name]["before_script"] = []
@@ -3036,6 +3193,16 @@ class CIConfig(unittest.TestCase):
                 broken["sealer-mutations"]["before_script"] = [line]
                 with self.assertRaisesRegex(AssertionError, "sealer-mutations"):
                     check_mutation_editor_runtime(broken)
+
+    def test_rotation_history_race_runtime_and_broken_controls(self):
+        check_rotation_history_race_runtime(self.config)
+        for lines in ([], ["apk add --no-cache python3 nodejs"],
+                      ["# apk add --no-cache build-base"],
+                      ["exit 0; apk add --no-cache build-base"]):
+            broken = copy.deepcopy(self.config)
+            broken["rotation-history-mutations"]["before_script"] = lines
+            with self.assertRaisesRegex(AssertionError, "race baseline"):
+                check_rotation_history_race_runtime(broken)
 
     def test_mutant_anchors_on_mr_and_broken_controls(self):
         check_mutant_anchors(self.config)
@@ -3315,7 +3482,9 @@ class CIConfig(unittest.TestCase):
             ("push rule dropped", lambda c: c["workflow"]["rules"].pop(index)),
             ("branch rule ahead of it", lambda c: c["workflow"]["rules"].insert(index, {"if": "$CI_COMMIT_BRANCH"})),
             # Main, web and api pipelines must keep full coverage.
-            ("main rule dropped", lambda c: c["workflow"]["rules"].pop(1)),
+            ("main push rule dropped", lambda c: c["workflow"]["rules"].__setitem__(
+                next(i for i, r in enumerate(c["workflow"]["rules"]) if r.get("if") == MAIN_PUSH_IF),
+                {"if": MAIN_PUSH_IF, "when": "never"})),
             ("web/api rule dropped", lambda c: c["workflow"]["rules"].pop(index + 1)),
             ("push rule widened", put({"if": "$CI_COMMIT_BRANCH", "when": "never"})),
         ]
@@ -3379,6 +3548,8 @@ class CIConfig(unittest.TestCase):
             # The intake browser suites back on the main push (as before 16.11.2026).
             "intake browser suites on the main push": lambda c: c[INTAKE_MUTATIONS].__setitem__(
                 "rules", [BATCH_NEVER, {"if": MR_IF, "when": "never"}, {"when": "on_success"}]),
+            "console sign-in suite on the main push": lambda c: c[CONSOLE_LOGIN_MUTATIONS].__setitem__(
+                "rules", [BATCH_NEVER, {"if": MR_IF, "when": "never"}, {"when": "on_success"}]),
             # The tag back in the one anchor: every mutation job on a release tag.
             "the anchor gains $CI_COMMIT_TAG": lambda c: anchor(c).append({"if": TAG_IF}),
             # The old trailing on_success: web, api and trigger pipelines run them.
@@ -3424,7 +3595,7 @@ class CIConfig(unittest.TestCase):
             check_branch_push_scope(broken)
         # positive control of the evaluator: the schedule still runs every one
         jobs = pipeline_jobs(self.config, MAIN | {"CI_PIPELINE_SOURCE": "schedule"})
-        self.assertTrue(mutation_runners(self.config, jobs) >= {"netns-mutation-run", INTAKE_MUTATIONS}, jobs)
+        self.assertTrue(mutation_runners(self.config, jobs) >= {"netns-mutation-run", *BROWSER_MUTATIONS}, jobs)
         self.assertTrue(every_mutation <= jobs, every_mutation - jobs)
         for context in (MAIN | {"CI_PIPELINE_SOURCE": "push"}, TAG):
             jobs = pipeline_jobs(self.config, context)
@@ -3441,16 +3612,31 @@ class CIConfig(unittest.TestCase):
             ("mutation anchor", lambda c: c["execrun-mutations"]["rules"].remove(BATCH_NEVER)),
             ("own rules", lambda c: c["mesh-rotation-e2e"]["rules"].remove(BATCH_NEVER)),
             ("intake", lambda c: c[INTAKE_MUTATIONS]["rules"].remove(BATCH_NEVER)),
+            ("console login", lambda c: c[CONSOLE_LOGIN_MUTATIONS]["rules"].remove(BATCH_NEVER)),
             # fmt-vet drops out of the batch: the child's tenancy job has no artifact
             ("fmt-vet", lambda c: c["fmt-vet"]["rules"].insert(0, BATCH_NEVER)),
             # the batch is no longer named, or is cancelled by a newer commit
-            ("name", lambda c: c["workflow"]["rules"][0]["variables"].clear()),
-            ("cancel", lambda c: c["workflow"]["rules"][0]["auto_cancel"].update(on_new_commit="interruptible")),
-            ("workflow order", lambda c: c["workflow"]["rules"].append(c["workflow"]["rules"].pop(0))),
+            ("name", lambda c: next(r for r in c["workflow"]["rules"] if "variables" in r)["variables"].clear()),
+            ("cancel", lambda c: next(r for r in c["workflow"]["rules"] if "variables" in r)["auto_cancel"].update(on_new_commit="interruptible")),
+            ("workflow order", lambda c: c["workflow"]["rules"].append(
+                c["workflow"]["rules"].pop(next(i for i, r in enumerate(c["workflow"]["rules"]) if "variables" in r)))),
             # the range job fails open: it exits instead of dropping its answer
             ("range fallback", lambda c: c[RANGE_JOB]["script"].__setitem__(
-                0, c[RANGE_JOB]["script"][0].replace("rm -f mutation-select.json", "exit 1"))),
+                1, c[RANGE_JOB]["script"][1].replace("rm -f mutation-select.json", "exit 1"))),
+            ("expected head guard", lambda c: c[RANGE_JOB]["script"].pop(0)),
+            ("expected head cannot fall back", lambda c: c[RANGE_JOB]["script"].__setitem__(
+                0, c[RANGE_JOB]["script"][0] + " || true")),
             ("trigger depend", lambda c: c[BATCH_TRIGGER]["trigger"].pop("strategy")),
+            ("admission concurrency lock", lambda c: c[BATCH_TRIGGER].pop("resource_group")),
+            ("per-ref admission race", lambda c: c[BATCH_TRIGGER].update(resource_group="keep-batch-$CI_COMMIT_REF_SLUG-$CI_COMMIT_SHA")),
+            ("admission failure fallback", lambda c: c[RANGE_JOB]["script"].__setitem__(-1,
+                c[RANGE_JOB]["script"][-1] + " || true")),
+            ("policy controls", lambda c: c["fmt-vet"]["script"].remove("python3 scripts/test_mutation_batch_policy.py")),
+            ("admission artifact", lambda c: c[RANGE_JOB]["artifacts"]["paths"].remove("mutations.full.yml")),
+            ("admission controls", lambda c: c["fmt-vet"]["script"].remove("python3 scripts/test_mutation_batch_admission.py")),
+            ("operator entry controls", lambda c: c["fmt-vet"]["script"].remove("python3 scripts/test_start_mutation_batch.py")),
+            ("job artifact controls", lambda c: c["fmt-vet"]["script"].remove("python3 scripts/test_mutation_job_receipt.py")),
+            ("job artifact plan", lambda c: c["mutation-range"]["artifacts"]["paths"].remove("mutation-job-reuse-plan.json")),
             ("trigger fmt-vet", lambda c: c[BATCH_TRIGGER]["needs"].pop()),
             ("trigger parent id", lambda c: c[BATCH_TRIGGER].pop("variables")),
             # the green commit is written before the other jobs finished, or by a main push
@@ -3482,17 +3668,76 @@ class CIConfig(unittest.TestCase):
                                        for s in broken[GREEN_JOB]["script"]]
         self.assertNotEqual(run_green(broken, "carry", junk), (0, None))
 
-    def test_child_preserves_main_protection(self):
-        for main, policy in [(True, "none"), (False, "interruptible")]:
-            config = yaml.safe_load(selector.render(False, main))
-            self.assertEqual(config["workflow"]["auto_cancel"]["on_new_commit"], policy)
-            self.assertTrue(config["default"]["interruptible"])
-            self.assertTrue(self.config["default"]["interruptible"])
+    def test_workflow_admission_and_broken_controls(self):
+        check_workflow_admission(self.config)
+        rules = self.config["workflow"]["rules"]
+        deny = [i for i, rule in enumerate(rules)
+                if rule.get("when") == "never" and 'merge_request_event' in rule.get("if", "")]
+        self.assertEqual(len(deny), 2)
+        for index in deny:
+            for mutation in ("remove", "disable", "move last"):
+                with self.subTest(index=index, mutation=mutation):
+                    broken = copy.deepcopy(self.config)
+                    mutated = broken["workflow"]["rules"]
+                    rule = mutated.pop(index)
+                    if mutation == "disable":
+                        mutated.insert(index, {"if": '$CI_PIPELINE_SOURCE == "unused"', "when": "never"})
+                    elif mutation == "move last":
+                        mutated.append(rule)
+                    with self.assertRaises(AssertionError):
+                        check_workflow_admission(broken)
+        # Removing either label boundary must reject a similar-label positive control.
+        index = next(i for i in deny if "CI_MERGE_REQUEST_LABELS" in rules[i]["if"])
+        for boundary in ("(^|,)", "(,|$)"):
+            broken = copy.deepcopy(self.config)
+            rule = broken["workflow"]["rules"][index]
+            rule["if"] = rule["if"].replace(boundary, "")
+            with self.assertRaises(AssertionError):
+                check_workflow_admission(broken)
+        for condition in (MAIN_PUSH_IF, '$CI_PIPELINE_SOURCE == "schedule"', TAG_IF,
+                          BATCH_IF + " && $CI_COMMIT_BRANCH"):
+            broken = copy.deepcopy(self.config)
+            rule = next(r for r in broken["workflow"]["rules"] if r.get("if") == condition)
+            rule["auto_cancel"]["on_new_commit"] = "conservative"
+            with self.subTest(condition=condition), self.assertRaises(AssertionError):
+                check_workflow_admission(broken)
+
+    def test_rule_evaluator_is_strict(self):
+        self.assertTrue(rule_matches('$A != "1"', {}))
+        self.assertFalse(rule_matches('$A != "1"', {"A": "1"}))
+        expression = '$A =~ /(^|,)(hold|wip)(,|$)/'
+        self.assertTrue(rule_matches(expression, {"A": "ci,hold,docs"}))
+        self.assertFalse(rule_matches(expression, {"A": "withhold,wip-extra"}))
+        self.assertFalse(rule_matches(expression, {}))
+        for expression in ('$A || $B', '$A !~ /x/', '$A == null', '$A =~ "x"',
+                           '$A == "x" trailing', '$A && ($B)', '$A && $B > "x"'):
+            with self.subTest(expression=expression), self.assertRaises(ValueError):
+                rule_matches(expression, {})
+
+    def test_child_preserves_parent_cancellation_policy(self):
+        cases = [(MAIN | {"CI_PIPELINE_SOURCE": "push"}, "interruptible"),
+                 (MR, "interruptible"), (TAG, "none")]
+        for branch in (MAIN, TOPIC):
+            cases.append((branch | {"CI_PIPELINE_SOURCE": "schedule"}, "none"))
+            cases.append((branch | {"CI_PIPELINE_SOURCE": "api", "KEEP_MUTATION_BATCH": "true"}, "none"))
+        for source in ("web", "api"):
+            cases.append((MAIN | {"CI_PIPELINE_SOURCE": source}, "none"))
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary) / "child.yml"
+            for context, policy in cases:
+                with self.subTest(context=context):
+                    run = subprocess.run([sys.executable, str(ROOT / "scripts/generate-test-pipeline.py"), str(output)],
+                                         env={"PATH": os.defpath} | context, capture_output=True, text=True)
+                    self.assertEqual(run.returncode, 0, run.stderr)
+                    child = yaml.safe_load(output.read_text())
+                    self.assertEqual(child["workflow"]["auto_cancel"]["on_new_commit"], policy)
+                    self.assertTrue(child["default"]["interruptible"])
+        self.assertTrue(self.config["default"]["interruptible"])
 
     def test_every_job_is_interruptible_with_named_exceptions(self):
         self.assertEqual(interruptible_violations(self.config), [])
         self.assertEqual(self.config["workflow"]["auto_cancel"]["on_new_commit"], "conservative")
-        # main and the nightly schedule are never cancelled by a newer commit
+        # Manual main runs and the nightly schedule remain protected from cancellation.
         rules = self.config["workflow"]["rules"]
         for cond in ('$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH', '$CI_PIPELINE_SOURCE == "schedule"'):
             rule = [r for r in rules if r.get("if") == cond]
@@ -3667,6 +3912,13 @@ class MutationSelector(unittest.TestCase):
                     self.assertEqual(select(path).count("scripts/check-dispatch-mutations.sh"), 1)
             self.assertIn("scripts/check-providertest-mutations.sh", select("pkg/provider/providertest/capture.go"))
             self.assertNotIn("scripts/check-dispatch-mutations.sh", select("README.md"))
+            self.assertIn("scripts/check-bb-decision-mutations.sh", select("api/openapi.yaml"))
+            decision_migration = "internal/store/migrations/00086_bb_decisions.sql"
+            self.assertIn("scripts/check-bb-decision-mutations.sh", select(decision_migration))
+            broken_migration = source.replace(" " + decision_migration, "")
+            self.assertNotIn("scripts/check-bb-decision-mutations.sh", select(decision_migration, broken_migration))
+            broken_contract = source.replace("bb-decision: api/openapi.yaml ", "bb-decision: ")
+            self.assertNotIn("scripts/check-bb-decision-mutations.sh", select("api/openapi.yaml", broken_contract))
             broken = source.replace("dispatch: internal/dispatch internal/api ", "dispatch: internal/dispatch ")
             self.assertNotIn("scripts/check-dispatch-mutations.sh", select("internal/api/router.go", broken))
             # A missing table row must fail closed even for an unrelated diff.

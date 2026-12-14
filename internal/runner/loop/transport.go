@@ -53,8 +53,9 @@ const (
 
 // HTTPTransport speaks to Keep Server's runner listener over mTLS.
 type HTTPTransport struct {
-	base   string
-	client *http.Client
+	base    string
+	client  *http.Client
+	renewal *certificateRenewal
 }
 
 // NewHTTPTransport builds the mTLS client from the enrolled credential.
@@ -64,20 +65,31 @@ func NewHTTPTransport(server string, cred runner.Credential, serverCA *x509.Cert
 	if !strings.HasPrefix(server, "https://") {
 		return nil, errors.New("loop: server must be an https URL")
 	}
-	cert := tls.Certificate{Certificate: [][]byte{cred.CertDER}, PrivateKey: cred.Key}
 	return &HTTPTransport{
-		base: strings.TrimRight(server, "/"),
-		client: &http.Client{
-			Transport: &http.Transport{TLSClientConfig: &tls.Config{
-				MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{cert}, RootCAs: serverCA,
-			}},
-			// A redirect must not carry the client certificate or a job id elsewhere.
-			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-		},
+		base:   strings.TrimRight(server, "/"),
+		client: runnerHTTPClient(tls.Certificate{Certificate: [][]byte{cred.CertDER}, PrivateKey: cred.Key}, serverCA),
 	}, nil
 }
 
+func runnerHTTPClient(cert tls.Certificate, serverCA *x509.CertPool) *http.Client {
+	return &http.Client{
+		Transport: &http.Transport{TLSClientConfig: &tls.Config{
+			MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{cert}, RootCAs: serverCA,
+		}},
+		// A redirect must not carry the client certificate or a job id elsewhere.
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+}
+
 func (t *HTTPTransport) do(ctx context.Context, timeout time.Duration, method, path string, body []byte) (*http.Response, context.CancelFunc, error) {
+	client, err := t.clientForRequest(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	return t.request(ctx, client, timeout, method, path, body)
+}
+
+func (t *HTTPTransport) request(ctx context.Context, client *http.Client, timeout time.Duration, method, path string, body []byte) (*http.Response, context.CancelFunc, error) {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	var rd io.Reader
 	if body != nil {
@@ -91,7 +103,7 @@ func (t *HTTPTransport) do(ctx context.Context, timeout time.Duration, method, p
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	resp, err := t.client.Do(req) //nolint:gosec // G704: the server URL is the operator's own -server flag
+	resp, err := client.Do(req) //nolint:gosec // G704: the server URL is the operator's own -server flag
 	if err != nil {
 		cancel()
 		return nil, nil, ErrTransport // the transport error text can name the URL

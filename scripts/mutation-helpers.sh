@@ -349,13 +349,14 @@ done
 # do not classify every "context deadline exceeded" as an infrastructure fault.
 mutation_infrastructure_counts() {
 	# Fixed signature names and matching-line counts only; never matching text.
-	for mutation_fault in process_timeout database_deadline scratch_create admin_pool_open database_connect; do
+	for mutation_fault in process_timeout database_deadline scratch_create admin_pool_open database_connect disk_full; do
 		case "$mutation_fault" in
 			process_timeout) mutation_signature='panic: test timed out' ;;
 			database_deadline) mutation_signature='database operation deadline exceeded' ;;
 			scratch_create) mutation_signature='create scratch database failed' ;;
 			admin_pool_open) mutation_signature='open admin pool on scratch database failed' ;;
 			database_connect) mutation_signature='connection failed (unclassified)' ;;
+			disk_full) mutation_signature='no space left on device' ;;
 		esac
 		mutation_matches=$(grep -F -c -- "$mutation_signature" "$1" || true)
 		if [ "$mutation_matches" -gt 0 ]; then
@@ -390,7 +391,7 @@ mutation_infrastructure_counts() {
 }
 
 mutation_infrastructure_failed() {
-	if grep -Eq 'panic: test timed out|database operation deadline exceeded|create scratch database failed|open admin pool on scratch database failed' "$1"; then
+	if grep -Eq 'panic: test timed out|database operation deadline exceeded|create scratch database failed|open admin pool on scratch database failed|no space left on device' "$1"; then
 		echo "FAIL mutation infrastructure: test database or process fault (${name:-baseline})"
 		mutation_infrastructure_counts "$1"
 		return 0

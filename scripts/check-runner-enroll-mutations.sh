@@ -381,6 +381,11 @@ mutate mtls-eku "$mtls" ./internal/mtls/... \
 	'KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageAny},' \
 	'^TestRequireMTLS_RejectsNonClientAuthCertificate$'
 
+mutate mtls-ed25519 "$mtls" ./internal/mtls/... \
+	'if leaf.PublicKeyAlgorithm != x509.Ed25519 {' \
+	'if false && leaf.PublicKeyAlgorithm != x509.Ed25519 {' \
+	'^TestRequireMTLSRejectsNonEd25519Leaf$'
+
 mutate mtls-chain "$mtls" ./internal/mtls/... \
 	'}); err != nil {' \
 	'}); false && err != nil {' \
@@ -453,6 +458,9 @@ mutate registry-check-org "$registry" ./internal/registry/... \
  'SELECT revoked_at IS NOT NULL, cert_serial FROM runners WHERE id = $1 AND org_id = $2' \
  'SELECT revoked_at IS NOT NULL, cert_serial FROM runners WHERE id = $1 AND $2::uuid IS NOT NULL' \
  '^TestCheckActiveRejectsCrossOrg$'
+mutate registry-check-host "$registry" ./internal/api/... \
+ 'AND host = $3' 'AND $3::text IS NOT NULL' \
+ '^TestRunnerRenewRejectsCertificateForDifferentRegistryHost$'
 mutate registry-update-org "$registry" ./internal/registry/... \
  'WHERE id = $3 AND org_id = $4' 'WHERE id = $3 AND $4::uuid IS NOT NULL' \
  '^TestUpdateCertRejectsCrossOrg$'
@@ -740,6 +748,23 @@ mutate delivery-attrs-provenance internal/store/migrations/00013_runner_delivery
  'attrs_source IS NOT NULL AND attrs_source = '\''enroll_token'\''' \
  'attrs_source = '\''enroll_token'\''' \
  '^TestRunnerDeliveryMigrationDowngradePreservesRunner$'
+
+mutate enroll-ip-forwarded internal/api/router.go ./internal/api/... \
+ 'ipRateLimit(enrollIPLimiter, nil, writeRateLimited,' \
+ 'ipRateLimit(enrollIPLimiter, deps.TrustedProxies, writeRateLimited,' \
+ '^TestEnrollRateLimitIP$'
+mutate enroll-token-unlimited "$runnersapi" ./internal/api/... \
+ 'tokenLimiter.take(tokenKey); !allowed {' \
+ 'tokenLimiter.take(tokenKey); false && !allowed {' \
+ '^TestEnrollRateLimitTokenAcrossIPs$'
+mutate enroll-token-response-canary "$runnersapi" ./internal/api/... \
+ 'tokenLimiter.take(tokenKey); !allowed {' \
+ 'tokenLimiter.take(tokenKey); !allowed { w.Header().Set("X-Test-Canary", req.Token)' \
+ '^TestEnrollRateLimitTokenAcrossIPs$'
+mutate runner-renew-late internal/runner/loop/renew.go ./internal/runner/loop/... \
+ 'time.Until(renewal.current.NotAfter) > renewBefore' \
+ 'time.Until(renewal.current.NotAfter) > 0' \
+ '^TestRunnerRenewBeforePoll$'
 
 # Each required trust-state outcome has its own missing-write control.
 mutate enroll-ok-audit "$runnersapi" ./internal/api/... \

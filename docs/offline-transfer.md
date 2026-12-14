@@ -34,6 +34,9 @@ manifest's profile, not the rows, decides which shape is required; a profile-2
 manifest over rows with a workspace, or the reverse, is refused as
 `reason=manifest`, and every refusal leaves the target unchanged.
 
+Organizations with per-org alert channel settings or recorded rotation
+incidents are refused by the current profile.
+
 Compatibility: profile 1 bundles are unchanged byte for byte. A `keep-server`
 build that predates profile 2 knows only profile 1: it refuses a profile-2
 manifest (`profile_version` is not 1) and cannot export a profile-2 source (its

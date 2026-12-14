@@ -8,8 +8,8 @@ which post-review jobs run them. In the mutation batch (started by hand;
 scripts/mutation-range.py: the commits since the last green batch),
 scripts/generate-mutation-pipeline.py turns the "jobs" part of the answer into
 the child pipeline of post-review jobs; a merge request pipeline runs no mutation
-job (owner decision of 13.11.2026), and the nightly schedule, the only pipeline
-that runs mutation jobs (owner decision of 16.11.2026), does not use the
+job, and the nightly schedule, the only pipeline that runs mutation jobs,
+does not use the selector and runs every job.
 selector and runs every job.
 
   scripts/mutation-select.py [--base origin/main] [--head HEAD] [--json out.json]
@@ -40,6 +40,8 @@ ALL_PATTERNS = [
     # The selector, its map and the pipeline generator never narrow their own change.
     r"^scripts/mutation-select\.(py|map)$", r"^scripts/mutation-range\.py$",
     r"^scripts/generate-mutation-pipeline\.py$",
+    r"^scripts/mutation-batch-admission\.py$",
+    r"^scripts/mutation-job-receipt\.py$",
     r"^internal/testutil/", r"^internal/zonecheck/",
 ]
 CI_CONFIG = ".gitlab-ci.yml"

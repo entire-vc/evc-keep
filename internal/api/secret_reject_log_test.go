@@ -39,7 +39,7 @@ func rejectLogLines(t *testing.T, logs string) []map[string]any {
 	return out
 }
 
-// Threat model §4.2 R-AUD-1, decision on #bc2d36db: a refused request body
+// Security contract (logs & audit): a refused request body
 // (413, 400) is not an event over a secret — no audit record — but leaves
 // one structured log record on the closed key set and never carries the body.
 func TestCreateSecretBodyRefusals_LogNotAudit(t *testing.T) {

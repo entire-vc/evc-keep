@@ -40,9 +40,7 @@ type HostPolicy struct {
 	// written as a plain 0600 file on a host without systemd-creds. Off by
 	// default: without it the target writer must refuse such a target
 	// rather than silently write it with less protection (threat model
-	// 7.4). internal/targets takes it as the
-	// WithSystemdCredPlaintextFallback write option; no runner code passes
-	// that option yet, so the flag is not wired into a running host.
+	// 7.4). The runner wires this flag to targets.WithSystemdCredPlaintextFallback.
 	SystemdCredPlaintextFallback bool `json:"systemd_cred_plaintext_fallback"`
 	// MaxDeploysPerHour caps deploy and exec jobs; see Limiter.
 	MaxDeploysPerHour int `json:"max_deploys_per_hour"`
@@ -85,6 +83,11 @@ type TargetRule struct {
 	// credential name can. A rule that sets it is reported by Warnings;
 	// the echo list still applies on top (threat model 7.1).
 	AllowNonCredentialName bool `json:"allow_non_credential_name,omitempty"`
+	// AllowWrite is an explicit opt-in that permits ActionDeploy on a
+	// yaml-scalar rule. Valid only when Kind == TargetYAMLScalar; off by
+	// default so existing read-only yaml-scalar and AdoptionTargets policies
+	// keep refusing ActionDeploy fail-closed.
+	AllowWrite bool `json:"allow_write,omitempty"`
 	// Units is the allowlist of consumer units (Target.Consumer) a deploy
 	// job matching this rule may name for restart. Deny by default: an
 	// empty or absent list permits no restart at all for this rule, even
@@ -123,8 +126,7 @@ type HealthCheck struct {
 	// ExpectStatus is the required HTTP status code.
 	ExpectStatus int64 `json:"expect_status,omitempty"`
 	// BodyMarker is a substring the response body must contain. Required:
-	// a bare status code proves nothing (fleet rule "HTTP 200 proves
-	// nothing") — never logged or returned, only compared.
+	// a bare status code proves nothing — never logged or returned, only compared.
 	BodyMarker string `json:"body_marker,omitempty"`
 	// TimeoutSeconds bounds the http check's request.
 	TimeoutSeconds int64 `json:"timeout_seconds,omitempty"`
@@ -191,8 +193,11 @@ func ResolveHealth(p HostPolicy, t Target) HealthCheck {
 		if r.Kind != t.Kind {
 			continue
 		}
+		if t.Kind == TargetYAMLScalar && !r.AllowWrite {
+			continue
+		}
 		for _, pre := range r.PathPrefixes {
-			if under(t.Path, pre) && r.allowsConsumer(t) {
+			if under(t.Path, pre) && r.allowsField(t) && r.allowsConsumer(t) {
 				return r.Health
 			}
 		}
@@ -255,6 +260,9 @@ func (p HostPolicy) Validate() error {
 	for _, r := range p.Targets {
 		if !knownKind(r.Kind) {
 			return fmt.Errorf("runnerproto: host policy: unknown target kind %q", r.Kind)
+		}
+		if r.AllowWrite && r.Kind != TargetYAMLScalar {
+			return fmt.Errorf("runnerproto: host policy: allow_write is only valid for %s", TargetYAMLScalar)
 		}
 		for _, pre := range r.PathPrefixes {
 			if err := ValidatePath(pre); err != nil {
@@ -365,9 +373,9 @@ var (
 		"COMPLUS_", "DOTNET_", "PIP_", "UV_", "BUNDLE_", "GEM_", "ERL_",
 		// clang reads CCC_OVERRIDE_OPTIONS and prints it on every call.
 		"CCC_",
-		// Found by review of the first release of this list (card
-		// e1f0d8e5): docker compose, ruby's GC settings, clang's C++
-		// include path, terraform's per-command arguments, cmake.
+		// Found during review of the initial env var list: docker compose,
+		// ruby's GC settings, clang's C++ include path, terraform's
+		// per-command arguments, cmake.
 		"COMPOSE_", "RUBY_", "OBJCPLUS_", "TF_CLI_ARGS", "CMAKE_",
 		// terraform prints input variables in plan output and validation
 		// errors unless the variable is declared sensitive.
@@ -551,14 +559,17 @@ func (r TargetRule) allowsConsumer(t Target) bool {
 }
 
 // consumerAllowed reports whether t.Consumer (and, for launchd, t.UID) is
-// allowed by some rule whose kind and path prefix match t.
+// allowed by some rule whose kind, path prefix, and field match t.
 func consumerAllowed(p HostPolicy, t Target) bool {
 	for _, r := range p.Targets {
 		if r.Kind != t.Kind {
 			continue
 		}
+		if t.Kind == TargetYAMLScalar && !r.AllowWrite {
+			continue
+		}
 		for _, pre := range r.PathPrefixes {
-			if under(t.Path, pre) && r.allowsConsumer(t) {
+			if under(t.Path, pre) && r.allowsField(t) && r.allowsConsumer(t) {
 				return true
 			}
 		}
@@ -599,6 +610,9 @@ func Check(j Job, p HostPolicy) error {
 	allowed := false
 	for _, r := range p.Targets {
 		if r.Kind != t.Kind {
+			continue
+		}
+		if j.Action == ActionDeploy && t.Kind == TargetYAMLScalar && !r.AllowWrite {
 			continue
 		}
 		for _, pre := range r.PathPrefixes {

@@ -97,7 +97,12 @@ func secretByID(w http.ResponseWriter, r *http.Request, sec *secretRoutes, perm 
 		return uuid.Nil, tenancy.Scope{}, p, false
 	}
 	tc := contextFromRequest(r, p)
-	found, err := sec.cat.Meta(r.Context(), p.OrgID, id, reachableScopes(tc))
+	found, err := sec.cat.MetaInOrg(r.Context(), p.OrgID, id)
+	if err != nil {
+		writeAppError(w, err, rid)
+		return uuid.Nil, tenancy.Scope{}, p, false
+	}
+	scoped, err := catalog.ScopeContains(r.Context(), sec.ir, p.OrgID, p.Scope, found.Scope)
 	if err != nil {
 		writeAppError(w, err, rid)
 		return uuid.Nil, tenancy.Scope{}, p, false
@@ -107,7 +112,7 @@ func secretByID(w http.ResponseWriter, r *http.Request, sec *secretRoutes, perm 
 		writeAppError(w, err, rid)
 		return uuid.Nil, tenancy.Scope{}, p, false
 	}
-	if !perms[perm] || (p.Scope != "" && p.Scope != found.Scope.String()) {
+	if !perms[perm] || !scoped {
 		writeAppError(w, catalog.NotFoundByID(id), rid)
 		return uuid.Nil, tenancy.Scope{}, p, false
 	}
@@ -207,7 +212,22 @@ func (c *carrierRoutes) list(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	rows, err := c.svc.List(r.Context(), p.OrgID, id)
+	var rows []carriers.Carrier
+	var err error
+	switch r.URL.Query().Get("include_retired") {
+	case "", "false":
+		rows, err = c.svc.List(r.Context(), p.OrgID, id)
+	case "true":
+		svc, ok := c.svc.(CarrierRetireService)
+		if !ok {
+			writeError(w, http.StatusServiceUnavailable, apperr.ClassNotReady, "carrier service unavailable", rid)
+			return
+		}
+		rows, err = svc.ListIncludingRetired(r.Context(), p.OrgID, id)
+	default:
+		writeError(w, http.StatusBadRequest, apperr.ClassInvalidArgument, "include_retired must be true or false", rid)
+		return
+	}
 	if err != nil {
 		carrierError(w, id, err, rid)
 		return

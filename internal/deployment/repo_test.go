@@ -108,7 +108,7 @@ func TestSubmitApprovalAndIdempotency(t *testing.T) {
 	f := newFixture(t)
 	in := f.request(t)
 	out, err := f.repo.Submit(f.ctx, in)
-	if err != nil || out.Status != NeedsApproval || out.ApprovalID == uuid.Nil || out.JobID != uuid.Nil {
+	if err != nil || out.Status != NeedsApproval || out.ApprovalID == uuid.Nil || out.JobID != uuid.Nil || !out.PolicyRuleMissing {
 		t.Fatal("missing policy created a runnable job or failed to request approval")
 	}
 	var jobs, records int
@@ -119,7 +119,7 @@ func TestSubmitApprovalAndIdempotency(t *testing.T) {
 		t.Fatal("decision missing its audit pair")
 	}
 	again, err := f.repo.Submit(f.ctx, in)
-	if err != nil || again.Created || !sameDecision(again, out) {
+	if err != nil || again.Created || again.PolicyRuleMissing || !sameDecision(again, out) {
 		t.Fatal("same request id was not idempotent")
 	}
 	in.Target.Path = "/srv/app/different"
@@ -475,9 +475,10 @@ func findPart(s, part string) bool {
 	return false
 }
 
-// sameDecision compares two outcomes by decision; Created differs by design on a replay.
+// sameDecision compares durable fields. Admission metadata is only set on creation.
 func sameDecision(a, b Outcome) bool {
 	a.Created, b.Created = false, false
+	a.PolicyRuleMissing, b.PolicyRuleMissing = false, false
 	return a == b
 }
 

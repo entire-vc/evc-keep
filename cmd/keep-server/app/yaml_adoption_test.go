@@ -39,6 +39,25 @@ import (
 // transactions and API reads. Transport authentication and protected file reads
 // have their own tests; no internal service here is replaced by a stand-in.
 func TestAdoptDispatchRealCryptoAndCarrierAPI(t *testing.T) {
+	runAdoptDispatch(t, "/srv/yaml-adoption/config.yaml", "service.token", func(scalar, _ string) []byte {
+		return []byte("service:\n  token: '" + scalar + "'\n")
+	})
+}
+
+// The same path for a field that selects one element of a list, on a JSON
+// carrier read by the YAML reader. The selected element is second and the
+// first holds the other value under the same member, so a reader that
+// ignored the selector would turn every match into a mismatch and back.
+func TestAdoptDispatchListSelectorOnJSONCarrier(t *testing.T) {
+	runAdoptDispatch(t, "/srv/yaml-adoption/agents.json", "agents[name=B].mesh_agent_key", func(scalar, other string) []byte {
+		return []byte(`{"agents":[{"name":"A","mesh_agent_key":"` + other + `"},{"name":"B","mesh_agent_key":"` + scalar + `"}]}`)
+	})
+}
+
+// runAdoptDispatch drives adopt, carrier GET, verify and discovery for one
+// yaml-scalar field. render returns the carrier file holding scalar at the
+// field and other next to it.
+func runAdoptDispatch(t *testing.T, path, field string, render func(scalar, other string) []byte) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	pool := scratchPool(t, ctx)
@@ -79,7 +98,7 @@ func TestAdoptDispatchRealCryptoAndCarrierAPI(t *testing.T) {
 	repo := deployment.NewRepo(pool, journal)
 	var adminID uuid.UUID
 	must(t, pool.QueryRow(ctx, `SELECT id FROM users WHERE org_id=$1 AND email='admin@example.test'`, f.org.ID).Scan(&adminID))
-	target := runnerproto.Target{Kind: runnerproto.TargetYAMLScalar, Path: "/srv/yaml-adoption/config.yaml", Field: "service.token", Mode: 0o600}
+	target := runnerproto.Target{Kind: runnerproto.TargetYAMLScalar, Path: path, Field: field, Mode: 0o600}
 	_, err = repo.SetPolicy(ctx, deployment.PolicyChange{OrgID: f.org.ID, ExpectRevision: -1, Actor: audit.Actor{Type: audit.ActorUser, ID: adminID.String(), Via: audit.ViaAPI}, Policy: deployment.Policy{AdoptionRules: []deployment.AdoptionRule{{SecretID: ref.ID, RunnerID: runnerID, Kind: target.Kind, Path: target.Path, Field: target.Field}}}})
 	must(t, err)
 	dis := dispatch.New(pool, journal, pki, f.local)
@@ -155,7 +174,11 @@ func TestAdoptDispatchRealCryptoAndCarrierAPI(t *testing.T) {
 		opened, err := builtin.OpenRunnerKey(job, delivery, env)
 		must(t, err)
 		defer opened.Wipe()
-		findings, err := targets.FingerprintYAML([]byte("service:\n  token: '"+scalar+"'\n"), []string{target.Field}, opened)
+		other := c.Value(1)
+		if scalar == other {
+			other = c.Value(2)
+		}
+		findings, err := targets.FingerprintYAML(render(scalar, other), []string{target.Field}, opened)
 		if err != nil || len(findings) != 1 {
 			t.Fatal("read-only YAML fingerprint failed")
 		}
@@ -272,7 +295,7 @@ func TestAdoptDispatchRealCryptoAndCarrierAPI(t *testing.T) {
 	must(t, err)
 	dkey, err := builtin.OpenDiscoverKey(djob, delivery, envelope)
 	must(t, err)
-	findings, err := targets.FingerprintYAML([]byte("service:\n  token: '"+c.Value(1)+"'\n"), []string{target.Field}, dkey)
+	findings, err := targets.FingerprintYAML(render(c.Value(1), c.Value(2)), []string{target.Field}, dkey)
 	dkey.Wipe()
 	must(t, err)
 	if len(findings) != 1 {

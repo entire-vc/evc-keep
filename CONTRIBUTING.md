@@ -49,8 +49,7 @@ is indistinguishable from a check that can't.
   to reset the database before each script. Shared files (`go.mod`, the
   linter config, the mutation helpers) select all of them.
   In CI a merge request pipeline runs no mutation suite and starts no
-  mutation child pipeline (owner decision of 13.11.2026), so the local run
-  above is your own check. The full set runs once a night, in the nightly
+  mutation child pipeline, so the local run above is your own check. The full set runs once a night, in the nightly
   schedule, and nowhere else: not on a push to `main`, not on a release tag,
   not in a pipeline started by hand on a branch. It covers what each merge
   brought to `main`. A release tag does not run the set again: its `release`
@@ -59,6 +58,84 @@ is indistinguishable from a check that can't.
   (`scripts/release-nightly-gate.py`). The batch pipeline
   (`KEEP_MUTATION_BATCH=true`) runs only when someone starts it by hand. A
   red nightly is fixed like a red `main`.
+- A manually started **branch** batch may explicitly set
+  `KEEP_MUTATION_PURPOSE` (a short lowercase purpose such as
+  `rotation-runtime-v1`) to allow completed-result reuse. Requests with the
+  same full ref, commit, purpose and generated job plan share the successful
+  mutation result for at most 24 hours. Use a distinct purpose when a consumer
+  requires a fresh runtime result. Without a purpose reuse is unavailable.
+  All manual batches share one trigger resource group until both child levels
+  finish. Before generating heavy suite jobs, optional batches check every
+  active or queued nightly FULL on the default branch and fail if one exists.
+  They check again immediately before publishing the child, after reuse API
+  work; a newly queued nightly or unavailable policy API still denies admission.
+  This includes manual batches without a purpose. Retrying admission rechecks
+  the policy and removes any stale generated child first. A batch admitted
+  before a nightly starts is not canceled or preempted; subsequent optional
+  admissions yield. Nightly FULL keeps its complete manifest and existing
+  suite resource groups. Missing policy data or API access fails admission;
+  it never restores the original FULL child or reports a successful skip.
+  Admission
+  checks the canonical producer, both successful child pipelines and every
+  expanded job, including shards. After policy admission, missing reuse proof
+  or a reuse API error keeps the original child and its per-job receipts. A reuse child preserves every
+  expanded job name. Each job checks its own producer again and publishes
+  `mutation-reuse.json` with the exact producer pipeline and job IDs, so
+  consumers can retrieve the original logs and artifacts.
+  It fails if that proof becomes unavailable. Nightly and release gates are
+  independent and never consume branch admission receipts.
+  Jobs with unchanged inputs can also reuse an executed shard from a different
+  commit of the same branch and purpose, within 24 hours. The successful job
+  publishes `.mutation-receipt/<job>-<shard>.json` as an artifact; its canonical
+  project, commit, root/child/job IDs, purpose, input digest and shard must all
+  match the GitLab producer and the root range plan. Pipeline success or a log
+  message alone is insufficient. Verified shards keep their exact expanded
+  job names as mandatory checks on `ci-fast`, without the suite resource group
+  or services. Each publishes its original producer refs in
+  `.mutation-receipt/consumer-<job>-<shard>.json`. Other shards keep their suite and resource group.
+  They check again before the suite body, to catch producers that finished
+  while they queued, and publish a consumer artifact on reuse. Consumer receipts
+  never become producers, including through exact-batch admission: that path
+  also revalidates every original job artifact against its publisher inputs.
+  Reuse requires the same active publisher throughout both pipeline chains,
+  with server-confirmed Maintainer or Owner membership and separated caches.
+  Receipts record the membership level and branch protection metadata; those
+  values must still match when consumed. Unavailable metadata, changed roles
+  or protection, and other publishers retain ordinary execution.
+  Missing, expired or unreadable proof runs the suite;
+  losing proof after generation makes the mandatory consumer check fail.
+  Admission covers concurrent requests selected before the first result
+  completed. The existing selector already avoids a completed unchanged
+  branch batch; its single `no-mutations` job stays unwrapped.
+  Start new requests through the canonical operator entry point:
+  `python3 scripts/start-mutation-batch.py --ref <full-branch-name> --head <full-commit-sha> --purpose <stable-consumer-purpose>`.
+  It checks the canonical project and current branch commit before creating
+  the pipeline with batch, purpose and expected-commit variables. Before
+  selection or child generation, CI requires that expected commit to match
+  `CI_COMMIT_SHA` for an explicit branch purpose. A moved ref or missing
+  expected commit fails that request without admitting mutation jobs.
+  Keep the same purpose for retries
+  of one consumer (for example, `rotation-history-runtime`); use a different
+  purpose for a consumer that needs fresh runtime evidence. It uses the
+  operator's existing `glab` account, starts one real batch, and never polls,
+  retries or cancels other jobs. A branch moving during creation is also
+  reported by the command; inspect that pipeline before consuming its result.
+  An agreed mandatory run can proceed during nightly FULL by adding
+  `--required --owner-card <full-card-uuid> --reason <public-nonblank-reason>`
+  to the same command. This is the operator's statement that this exact
+  ref, full commit and purpose were agreed on that owner card. A UUID alone
+  is not agreement; the command does not machine-verify approval or membership.
+  Keep the reason printable, at most 256 characters, and free of secrets.
+  These options supply `KEEP_MUTATION_REQUIRED=true`, `KEEP_MUTATION_OWNER_CARD`,
+  `KEEP_MUTATION_REASON` and `KEEP_MUTATION_EXPECTED_REF` alongside the existing
+  purpose and expected SHA. The successful root `mutation-range` artifact
+  binds the full tuple, project, pipeline and job IDs. Admission retrieves
+  that artifact from the verified root job and checks equality, actual ref/SHA,
+  root/bridge/wrapper identity and the active publisher throughout the chain.
+  Missing, foreign or mismatched evidence fails before creating suite jobs,
+  including on retry. The artifact and admission receipt retain the statement
+  for audit. Existing reuse trust checks, release gates and protected job
+  rules still apply; mandatory admission does not override them.
 - Before waiting on CI, look at the pipeline of `main`. If `main` is red,
   your merge request will not go green for reasons that are not yours:
   depend on the fix for `main` instead of re-running CI.
@@ -206,12 +283,22 @@ The default branch, scheduled and manually started pipelines always run
 full coverage. Set `KEEP_FULL_CI=1` to force it in an MR as well.
 Full mutation set: the nightly schedule on main, and only there.
 
-A push to any other branch runs only the security stage (the secret scan
-and its selftests). Full coverage for that commit comes from its MR
-pipeline, so a branch is not tested twice when the MR is opened right
-after the push (the open-MR workflow rule only sees MRs that already
-exist). To test a branch before it is ready for review, open a draft MR
-or start a pipeline for the branch manually.
+A push to any other branch creates no branch pipeline. Full coverage for
+that commit comes from its MR pipeline; the nightly branch secret scan
+covers commits outside the default branch. Draft MRs skip pipelines unless
+`RUN_DRAFT_CI=1`. Any of the labels `hold`, `no-automerge`, `no-merge`,
+`do-not-merge`, `dont-merge`, `wip`, `blocked`, `needs-review` or
+`needs-independent-review` skips MR pipelines even with the draft override.
+To test a branch before it is ready for review, use that override on a draft
+without a hold label, or start a branch pipeline manually. After clearing
+the draft or hold gate, push again or run an MR pipeline explicitly if the
+state change did not create one.
+
+New pushes to the default branch cancel interruptible jobs from older
+push pipelines, including their full-test children. Publishing and release
+jobs remain non-interruptible. Scheduled pipelines, mutation batches and
+release tags retain `on_new_commit: none`; manually started default-branch
+pipelines keep that policy too.
 
 Run `python3 scripts/test_ci_config.py` (with PyYAML installed) when
 changing the CI configuration or selector. The checks include negative

@@ -204,11 +204,14 @@ func TestRunSelfRotateLogsClassOnly(t *testing.T) {
 
 func TestWireSelfRotateRefusals(t *testing.T) {
 	ctx := context.Background()
+	if svc, err := sealSvcToken(ctx, config.Config{}, Options{}, nil, obs.New(&bytes.Buffer{})); err != nil || svc != nil {
+		t.Fatalf("off must be a no-op: %v %v", svc != nil, err)
+	}
 	if err := wireSelfRotate(ctx, config.Config{}, Options{}, nil, nil, obs.New(&bytes.Buffer{})); err != nil {
 		t.Fatalf("off must be a no-op: %v", err)
 	}
 	cfg := config.Config{MeshSelfRotate: config.MeshSelfRotate{Enabled: true}}
-	if err := wireSelfRotate(ctx, cfg, Options{}, nil, nil, obs.New(&bytes.Buffer{})); err == nil {
+	if _, err := sealSvcToken(ctx, cfg, Options{}, nil, obs.New(&bytes.Buffer{})); err == nil {
 		t.Fatal("a build without the plugin accepted the configuration")
 	}
 }
@@ -365,7 +368,11 @@ func TestSealOnlySealsAndNeverRotates(t *testing.T) {
 	var built, rotated atomic.Int32
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	// What a start does: sealSvcToken bootstraps, wireSelfRotate starts.
 	start := func() error {
+		if err := r.boot(path); err != nil {
+			return err
+		}
 		return startSelfRotate(ctx, sr, sealOnlyOptions(&built, &rotated), r.store, nil, r.fp, obs.New(r.logs))
 	}
 	if err := start(); err != nil {
@@ -422,7 +429,10 @@ func TestSealOnlyRefusedFileStopsTheStart(t *testing.T) {
 	r := newBootRig(t)
 	sr := config.MeshSelfRotate{SealOnly: true, BootstrapFile: tokenFileMode(t, 0o644, "ext_"+c.Value(0))}
 	var built, rotated atomic.Int32
-	err := startSelfRotate(context.Background(), sr, sealOnlyOptions(&built, &rotated), r.store, nil, r.fp, obs.New(r.logs))
+	err := r.boot(sr.BootstrapFile)
+	if err == nil {
+		err = startSelfRotate(context.Background(), sr, sealOnlyOptions(&built, &rotated), r.store, nil, r.fp, obs.New(r.logs))
+	}
 	if err == nil {
 		t.Fatal("seal-only accepted a group-readable file")
 	}
@@ -437,7 +447,7 @@ func TestSealOnlyRefusedFileStopsTheStart(t *testing.T) {
 // The core build has no plugin: seal-only stops its start like rotation does.
 func TestWireSealOnlyNeedsThePlugin(t *testing.T) {
 	cfg := config.Config{MeshSelfRotate: config.MeshSelfRotate{SealOnly: true}}
-	err := wireSelfRotate(context.Background(), cfg, Options{}, nil, nil, obs.New(&bytes.Buffer{}))
+	_, err := sealSvcToken(context.Background(), cfg, Options{}, nil, obs.New(&bytes.Buffer{}))
 	if err == nil || !strings.Contains(err.Error(), "no Mesh plugin") {
 		t.Fatalf("a build without the plugin accepted seal-only: %v", err)
 	}
@@ -499,5 +509,46 @@ func TestStagedLeftLogsClassOnly(t *testing.T) {
 	}
 	if c.In(logs.String()) {
 		t.Fatal("canary surfaced in the staged-cleanup log")
+	}
+}
+
+// The agent-key rotators get the sealed store itself, read per call, and a
+// plain nil without one: a typed nil inside the interface would read as a
+// sealed mode in the plugin.
+func TestRotatorTokensIsTheSealedStoreOrNil(t *testing.T) {
+	if rotatorTokens(nil) != nil {
+		t.Fatal("no sealed store must reach the plugin as nil")
+	}
+	r := newBootRig(t)
+	ctx := context.Background()
+	if err := r.boot(tokenFileMode(t, 0o600, "ext_first\n")); err != nil {
+		t.Fatal(err)
+	}
+	tokens := rotatorTokens(&sealedSvcToken{store: r.store, fpKey: r.fp})
+	if tokens == nil {
+		t.Fatal("the sealed store did not reach the plugin")
+	}
+	if got, err := tokens.Token(ctx); err != nil || got != "ext_first" {
+		t.Fatalf("the sealed token is not the store's: %v", err)
+	}
+	id := uuid.NewString()
+	if err := r.store.Stage(ctx, id, secret.New([]byte("ext_second"))); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.store.Activate(ctx, id); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := tokens.Token(ctx); err != nil || got != "ext_second" {
+		t.Fatalf("a self-rotated token is not seen on the next call: %v", err)
+	}
+	// The plugin gets the token only: no assertion reaches the store's writes.
+	if _, ok := tokens.(SelfRotateStore); ok {
+		t.Fatal("the rotators' token source widens to the store's Stage/Activate/Discard")
+	}
+	if _, ok := tokens.(*svctoken.Store); ok {
+		t.Fatal("the rotators' token source is the store itself")
+	}
+	if _, ok := tokens.(interface{ OnStagedLeft(func(error)) }); ok {
+		t.Fatal("the rotators' token source reaches the store's cleanup hook")
 	}
 }

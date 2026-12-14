@@ -24,7 +24,9 @@ func Seed(t testing.TB, ctx context.Context, db *pgxpool.Pool, org uuid.UUID, ta
 		sql  string
 		args []any
 	}{
-		{`INSERT INTO organizations (id, name, key_level) VALUES ($1, $2, 'workspace')`, []any{org, "org-" + tag}},
+		{`INSERT INTO organizations (id, name, key_level, console_oidc_issuer, console_oidc_client_id,
+		 console_oidc_subject_scheme, console_oidc_enabled, console_token_login)
+		 VALUES ($1, $2, 'workspace', 'https://idp.example.test', 'keep-console', 'oidc', true, false)`, []any{org, "org-" + tag}},
 		{`INSERT INTO users (id, org_id, email, external_ref, status, removed_at) VALUES ($1,$2,$3,'ext-1','removed', now())`, []any{u1, org, "a-" + tag + "@example.test"}},
 		{`INSERT INTO users (id, org_id, email) VALUES ($1,$2,$3)`, []any{u2, org, "b-" + tag + "@example.test"}},
 		{`INSERT INTO agents (id, org_id, sponsor_user_id, name, external_ref) VALUES ($1,$2,$3,'agent-1','ext-a')`, []any{agent, org, u2}},

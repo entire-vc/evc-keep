@@ -141,9 +141,9 @@ up() {
     # the token body without its keep_<kind>_ prefix is as usable as the whole
     sed "s/^[^_]*_[^_]*_//" /exchange/admin-token >/operator/needles/admin-token-body
     printf "Authorization: Bearer %s\n" "$(cat /exchange/admin-token)" >/operator/hdr
-    curl -fsS -H @/operator/hdr -H "Content-Type: application/json" \
+    curl -fsS --cacert /pki/server-ca.pem -H @/operator/hdr -H "Content-Type: application/json" \
       -d "{\"kind\":\"a\",\"principal_id\":\"'"$(state agent)"'\",\"scope\":\"org:'"$org"'\"}" \
-      http://keep-server:8080/orgs/'"$org"'/tokens | jq -r .token | tr -d "\n" >/operator/needles/agent-token
+      https://keep-server:8443/orgs/'"$org"'/tokens | jq -r .token | tr -d "\n" >/operator/needles/agent-token
     sed "s/^[^_]*_[^_]*_//" /operator/needles/agent-token >/operator/needles/agent-token-body'
   OP cat /operator/needles/agent-token \
     | AG sh -c 'umask 077; mkdir -p "$HOME/.config/keep"; tr -d "\n" >"$HOME/.config/keep/token"'
@@ -153,20 +153,20 @@ up() {
   [ "$MESH" = 0 ] || mesh_up "$org"
   say "== secret and its first value (entered by a human at the input link)"
   # The administrator defines the secret (a name and a locator, no value).
-  OP sh -c 'curl -fsS -H @/operator/hdr -H "Content-Type: application/json" \
+  OP sh -c 'curl -fsS --cacert /pki/server-ca.pem -H @/operator/hdr -H "Content-Type: application/json" \
       -d "{\"scope_level\":\"org\",\"scope_id\":\"'"$org"'\",\"name\":\"'"$SECRET_NAME"'\",\"class\":\"dev\",\"type\":\"generic\",\"provider_ref\":\"builtin://default/'"$SECRET_NAME"'\"}" \
-      http://keep-server:8080/orgs/'"$org"'/secrets | jq -r .id' >"$OUT/state/secret"
+      https://keep-server:8443/orgs/'"$org"'/secrets | jq -r .id' >"$OUT/state/secret"
   [ "$MESH" = 0 ] || OP mesh-setup.sh bind "$(state secret)"
   local link
   link=$(mcp request_secret_input "{\"secret\":\"$SECRET_NAME\",\"ttl\":\"10m\"}" | jq -r .url)
   OP install -d -m 0700 /operator/needles
-  # The page is served for the agent's loopback address; the operator reaches it by name.
-  link=${link/127.0.0.1/keep-server}
+  # The page is served for the agent's loopback address; the operator reaches it over TLS by service name.
+  link="https://keep-server:8443${link#http://127.0.0.1:8080}"
   # In the Mesh stand the human types the test agent's first key, so the secret IS that key.
   # ${hv[@]+"${hv[@]}"}: Bash 3.2 (macOS /bin/bash) under set -u treats an empty
   # array as unbound; this form expands to nothing there, with no empty argument.
   local hv=(); [ "$MESH" = 0 ] || hv=(-e KEEP_HUMAN_VALUE_FILE=/operator/mesh/agent-key-1)
-  C exec -T -e "KEEP_HUMAN_LINK=$link" -e KEEP_HUMAN_OUT=/operator/needles/canary-v1 ${hv[@]+"${hv[@]}"} operator \
+  C exec -T -e SSL_CERT_FILE=/pki/server-ca.pem -e "KEEP_HUMAN_LINK=$link" -e KEEP_HUMAN_OUT=/operator/needles/canary-v1 ${hv[@]+"${hv[@]}"} operator \
     humaninput -test.run TestHumanEntersTheValue -test.count=1 | tee -a "$OUT/script.log"
 
   say "== runners: each host enrolls under its own identity"
@@ -501,7 +501,7 @@ build_info() {
     --arg img_server "$(docker image inspect --format '{{.Id}}' "$img-server")" \
     --arg img_tools "$(docker image inspect --format '{{.Id}}' "$img-tools")" \
     --arg img_host "$(docker image inspect --format '{{.Id}}' "$img-host")" \
-    --argjson srv_version "$(HX operator curl -fsS http://keep-server:8080/version)" \
+    --argjson srv_version "$(HX operator curl -fsS --cacert /pki/server-ca.pem https://keep-server:8443/version)" \
     '{commit:$commit, working_tree_dirty:$dirty, dirty_paths:$dirty_paths,
       versions:{keep:$keep, keep_runner:$runner, keep_server:$srv_version},
       binaries_sha256:{"keep-server":$srv_sha, keep:$keep_sha, "keep-runner@host-a":$runner_a_sha, "keep-runner@host-b":$runner_b_sha, consumer:$consumer_sha},

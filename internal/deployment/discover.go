@@ -193,7 +193,7 @@ func (r *Repo) SubmitDiscover(ctx context.Context, in DiscoverRequest) (Discover
 	var registered int
 	if err = tx.QueryRow(ctx, `SELECT count(*) FROM carriers c
 	 JOIN secrets s ON s.org_id=c.org_id AND s.id=c.secret_id AND s.store_id=$2 AND s.status='active'
-	 WHERE c.org_id=$1 AND c.host=$3 AND c.target_field<>'' AND c.target_kind IN (`+discoverableKinds+`)`, in.OrgID, in.StoreID, host).Scan(&registered); err != nil {
+	 WHERE c.org_id=$1 AND c.host=$3 AND c.state<>'retired' AND c.target_field<>'' AND c.target_kind IN (`+discoverableKinds+`)`, in.OrgID, in.StoreID, host).Scan(&registered); err != nil {
 		return DiscoverReport{}, ErrUnavailable
 	}
 	if registered > MaxDiscoverCarriers {
@@ -438,12 +438,14 @@ func ApplyDiscoverResultTx(ctx context.Context, tx pgx.Tx, org uuid.UUID, job ru
 	if err != nil {
 		return DiscoverSummary{}, ErrDiscoverRejected
 	}
+	// A retired carrier is not known here: the place is no longer managed,
+	// so a value the runner still finds there is reported as sprawl.
 	rows, err := tx.Query(ctx, `SELECT c.id,c.target_kind,c.target_path,c.target_field,v.fingerprint
 	 FROM carriers c
 	 JOIN runners r ON r.org_id=c.org_id AND r.id=$3 AND r.host=c.host
 	 JOIN secrets s ON s.org_id=c.org_id AND s.id=c.secret_id AND s.store_id=$2 AND s.status='active'
 	 JOIN LATERAL (SELECT fingerprint FROM secret_versions v WHERE v.org_id=s.org_id AND v.secret_id=s.id AND NOT v.disabled ORDER BY v.seal_seq DESC LIMIT 1) v ON true
-	 WHERE c.org_id=$1 AND c.target_field<>'' AND c.target_kind IN (`+discoverableKinds+`)
+	 WHERE c.org_id=$1 AND c.state<>'retired' AND c.target_field<>'' AND c.target_kind IN (`+discoverableKinds+`)
 	 ORDER BY c.id`, org, storeID, runnerID)
 	if err != nil {
 		return DiscoverSummary{}, ErrUnavailable

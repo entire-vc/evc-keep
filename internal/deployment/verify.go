@@ -6,9 +6,11 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"slices"
 	"time"
 
 	"github.com/entire-vc/evc-keep/internal/audit"
+	"github.com/entire-vc/evc-keep/internal/identity"
 	"github.com/entire-vc/evc-keep/internal/reqid"
 	"github.com/entire-vc/evc-keep/internal/tenancy"
 	"github.com/entire-vc/evc-keep/pkg/fingerprint"
@@ -51,6 +53,7 @@ type VerifyRequest struct {
 	SecretID  uuid.UUID
 	RequestID string
 	Actor     audit.Actor
+	Profile   identity.IntegrationProfile // authenticated target restrictions
 	// ProviderVersion, when set, names the version the carriers are expected to
 	// hold instead of the newest enabled one: a rotation that put its carriers
 	// back on the old version reads them against it while the failed new
@@ -61,15 +64,16 @@ type VerifyRequest struct {
 // VerifyItem is one carrier's line of a verification. No value, path content
 // or runner text: the destination as registered, a state and a timestamp.
 type VerifyItem struct {
-	CarrierID      uuid.UUID
-	RunnerID       uuid.UUID
-	Host           string
-	TargetKind     runnerproto.TargetKind
-	TargetPath     string
-	TargetField    string
-	State          VerifyState
-	ErrorClass     runnerproto.ErrorClass
-	LastVerifiedAt *time.Time
+	CarrierID           uuid.UUID
+	RunnerID            uuid.UUID
+	Host                string
+	TargetKind          runnerproto.TargetKind
+	TargetPath          string
+	TargetField         string
+	State               VerifyState
+	ErrorClass          runnerproto.ErrorClass
+	ObservedFingerprint string
+	LastVerifiedAt      *time.Time
 }
 
 // VerifyReport is the durable state of one verification.
@@ -121,14 +125,24 @@ func (r *Repo) SubmitVerify(ctx context.Context, in VerifyRequest) (VerifyReport
 	if r == nil || r.pool == nil || r.journal == nil || r.trust == nil {
 		return VerifyReport{}, ErrUnavailable
 	}
-	if in.OrgID == uuid.Nil || in.SecretID == uuid.Nil || in.Scope.ID == uuid.Nil || !reqid.Valid(in.RequestID) || in.Actor.ID == "" || !knownActor(in.Actor) {
+	actorKnown := knownActor(in.Actor)
+	if in.Profile == identity.ProfileBBPlugin {
+		actorKnown = in.Actor.Via == audit.ViaBBPlugin && knownDeploymentActor(in.Actor)
+	}
+	if in.OrgID == uuid.Nil || in.SecretID == uuid.Nil || in.Scope.ID == uuid.Nil || !reqid.Valid(in.RequestID) || in.Actor.ID == "" || !actorKnown {
 		return VerifyReport{}, ErrInvalidArgument
 	}
 	hashed := []string{in.OrgID.String(), in.SecretID.String(), in.Scope.String()}
 	if in.ProviderVersion != "" {
 		hashed = append(hashed, in.ProviderVersion) // unpinned requests keep their stored hash
 	}
-	hash := bindHash("keep/verify/request/v1", hashed...)
+	// An idempotent retry must keep its target ceiling. Use a distinct
+	// namespace for profile requests and preserve stored legacy hashes.
+	namespace := "keep/verify/request/v1"
+	if in.Profile != "" {
+		namespace += "/" + string(in.Profile)
+	}
+	hash := bindHash(namespace, hashed...)
 	tx, err := r.pool.Begin(ctx)
 	if err != nil {
 		return VerifyReport{}, ErrUnavailable
@@ -171,7 +185,7 @@ func (r *Repo) SubmitVerify(ctx context.Context, in VerifyRequest) (VerifyReport
 	if recent >= MaxVerifiesPerHour {
 		return VerifyReport{}, ErrVerifyRateLimited
 	}
-	list, err := loadVerifyCarriers(ctx, tx, in.OrgID, in.SecretID)
+	list, err := loadVerifyCarriers(ctx, tx, in.OrgID, in.SecretID, in.Profile)
 	if err != nil {
 		return VerifyReport{}, err
 	}
@@ -236,8 +250,8 @@ func (r *Repo) SubmitVerify(ctx context.Context, in VerifyRequest) (VerifyReport
 	return rep, nil
 }
 
-func loadVerifyCarriers(ctx context.Context, tx pgx.Tx, org, secretID uuid.UUID) ([]verifyCarrier, error) {
-	rows, err := tx.Query(ctx, `SELECT id,host,target_kind,target_path,target_field FROM carriers WHERE org_id=$1 AND secret_id=$2 ORDER BY host,target_kind,target_path,target_field,id LIMIT $3`, org, secretID, MaxVerifyCarriers+1)
+func loadVerifyCarriers(ctx context.Context, tx pgx.Tx, org, secretID uuid.UUID, profile identity.IntegrationProfile) ([]verifyCarrier, error) {
+	rows, err := tx.Query(ctx, `SELECT id,host,target_kind,target_path,target_field FROM carriers WHERE org_id=$1 AND secret_id=$2 AND state<>'retired' ORDER BY host,target_kind,target_path,target_field,id LIMIT $3`, org, secretID, MaxVerifyCarriers+1)
 	if err != nil {
 		return nil, ErrUnavailable
 	}
@@ -248,23 +262,27 @@ func loadVerifyCarriers(ctx context.Context, tx pgx.Tx, org, secretID uuid.UUID)
 		if rows.Scan(&c.id, &c.host, &c.kind, &c.path, &c.field) != nil {
 			return nil, ErrUnavailable
 		}
-		c.target = verifyTarget(runnerproto.TargetKind(c.kind), c.path, c.field)
-		// A registered carrier that no longer passes the job's own structure
-		// or looks like a network destination is reported, not dispatched.
-		c.failedStructure = c.target.Validate() != nil || networkTarget(c.target)
 		out = append(out, c)
 	}
 	if rows.Err() != nil {
 		return nil, ErrUnavailable
 	}
 	rows.Close()
-	for i := range out {
-		if err := nameSystemdCredential(ctx, tx, org, secretID, &out[i]); err != nil {
-			return nil, err
-		}
-	}
 	if len(out) > MaxVerifyCarriers {
 		return nil, ErrTooManyCarriers
+	}
+	out = slices.DeleteFunc(out, func(c verifyCarrier) bool {
+		return !profile.AllowsCarrierTarget(c.kind)
+	})
+	for i := range out {
+		c := &out[i]
+		c.target = verifyTarget(runnerproto.TargetKind(c.kind), c.path, c.field)
+		// A registered carrier that no longer passes the job's own structure
+		// or looks like a network destination is reported, not dispatched.
+		c.failedStructure = c.target.Validate() != nil || networkTarget(c.target)
+		if err := nameSystemdCredential(ctx, tx, org, secretID, c); err != nil {
+			return nil, err
+		}
 	}
 	return out, nil
 }
@@ -377,7 +395,7 @@ func readVerify(ctx context.Context, q querier, org uuid.UUID, requestID string)
 	rows, err := q.Query(ctx, `SELECT i.carrier_id,i.runner_id,c.host,c.target_kind,c.target_path,c.target_field,
 	 CASE WHEN i.state='pending' AND j.expires_at<clock_timestamp() THEN 'unreachable' ELSE i.state END,
 	 CASE WHEN i.state='pending' AND j.expires_at<clock_timestamp() THEN 'job_expired' ELSE i.error_class END,
-	 i.completed_at
+	 i.completed_at,COALESCE(i.observed_fingerprint,'')
 	 FROM carrier_verification_items i
 	 JOIN carriers c ON c.org_id=i.org_id AND c.id=i.carrier_id
 	 LEFT JOIN deployment_jobs j ON j.org_id=i.org_id AND j.id=i.job_id
@@ -391,7 +409,7 @@ func readVerify(ctx context.Context, q querier, org uuid.UUID, requestID string)
 		var it VerifyItem
 		var runner *uuid.UUID
 		var state, class, kind string
-		if rows.Scan(&it.CarrierID, &runner, &it.Host, &kind, &it.TargetPath, &it.TargetField, &state, &class, &it.LastVerifiedAt) != nil {
+		if rows.Scan(&it.CarrierID, &runner, &it.Host, &kind, &it.TargetPath, &it.TargetField, &state, &class, &it.LastVerifiedAt, &it.ObservedFingerprint) != nil {
 			return VerifyReport{}, ErrUnavailable
 		}
 		if runner != nil {
@@ -451,7 +469,9 @@ func ApplyVerifyResultTx(ctx context.Context, tx pgx.Tx, org uuid.UUID, job runn
 	if err != nil {
 		return "", false, ErrUnavailable
 	}
-	const current = ` AND (SELECT v.fingerprint FROM secret_versions v WHERE v.org_id=c.org_id AND v.secret_id=c.secret_id AND NOT v.disabled ORDER BY v.seal_seq DESC LIMIT 1)=$3`
+	// A carrier retired while its verify was in flight stays retired: the
+	// result is kept on the verify item, the registry row is not revived.
+	const current = ` AND c.state<>'retired' AND (SELECT v.fingerprint FROM secret_versions v WHERE v.org_id=c.org_id AND v.secret_id=c.secret_id AND NOT v.disabled ORDER BY v.seal_seq DESC LIMIT 1)=$3`
 	switch {
 	case state == VerifyMatch:
 		_, err = tx.Exec(ctx, `UPDATE carriers c SET state='registered',version=$4,last_fp=$3,last_verified_at=clock_timestamp(),updated_at=clock_timestamp() WHERE c.org_id=$1 AND c.id=$2`+current,

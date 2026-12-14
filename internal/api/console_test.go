@@ -24,9 +24,23 @@ import (
 // fakeApprovals is the durable service's stand-in: it records every decision
 // that reaches it, which is exactly what the refusal tests assert never happens.
 type fakeApprovals struct {
-	items   map[uuid.UUID]deployment.Approval
+	items map[uuid.UUID]deployment.Approval
+	// orgs is what the pre-session lookup resolves: an approval id to its
+	// organization, another organization's ids included.
+	orgs    map[uuid.UUID]uuid.UUID
+	orgErr  error
 	decided []deployment.DecideInput
 	err     error
+}
+
+func (s *fakeApprovals) ApprovalOrg(_ context.Context, id uuid.UUID) (uuid.UUID, error) {
+	if s.orgErr != nil {
+		return uuid.Nil, s.orgErr
+	}
+	if org, ok := s.orgs[id]; ok {
+		return org, nil
+	}
+	return uuid.Nil, deployment.ErrNotFound
 }
 
 func (s *fakeApprovals) ListApprovals(_ context.Context, org uuid.UUID, _ int) ([]deployment.Approval, error) {
@@ -66,7 +80,7 @@ type consoleFixture struct {
 func newConsoleFixture(t *testing.T) *consoleFixture {
 	t.Helper()
 	f := newRouteFixture(t)
-	c := &consoleFixture{routeFixture: f, svc: &fakeApprovals{items: map[uuid.UUID]deployment.Approval{}}}
+	c := &consoleFixture{routeFixture: f, svc: &fakeApprovals{items: map[uuid.UUID]deployment.Approval{}, orgs: map[uuid.UUID]uuid.UUID{}}}
 	f.router = NewRouter(obs.New(io.Discard), f.pool, Deps{Approvals: c.svc, PublicURL: "https://keep.example.test"})
 	requester := f.mustUser("requester")
 	c.admin = f.mustAdmin("boss")
@@ -77,6 +91,7 @@ func newConsoleFixture(t *testing.T) *consoleFixture {
 		SecretID:  uuid.New(), SecretName: "db-password", SecretClass: "prod", Scope: tenancy.Org(f.org.ID), RunnerID: uuid.New(),
 		Target: runnerproto.Target{Kind: runnerproto.TargetFile, Path: "/srv/app/key", Mode: 0o600, UID: 1001, GID: 1001}}
 	c.svc.items[c.approval.ID] = c.approval
+	c.svc.orgs[c.approval.ID] = f.org.ID
 	return c
 }
 
@@ -164,10 +179,12 @@ func TestConsoleLoginCookieFlagsAndBadToken(t *testing.T) {
 
 func TestConsoleNeedsSession(t *testing.T) {
 	c := newConsoleFixture(t)
-	for _, p := range []string{"/console/approvals", "/console/approvals/" + c.approval.ID.String()} {
+	// The card's link goes to the sign-in page of its organization
+	// (console_return_test.go); neither page is shown.
+	for p, login := range map[string]string{"/console/approvals": "/console/login", "/console/approvals/" + c.approval.ID.String(): "/console/login?org=" + c.org.ID.String()} {
 		rec := c.req(http.MethodGet, p, nil, nil, nil)
-		if rec.Code != http.StatusSeeOther || rec.Header().Get("Location") != "/console/login" || strings.Contains(rec.Body.String(), "db-password") {
-			t.Fatalf("%s without a session: %d", p, rec.Code)
+		if rec.Code != http.StatusSeeOther || rec.Header().Get("Location") != login || strings.Contains(rec.Body.String(), "db-password") {
+			t.Fatalf("%s without a session: %d %q", p, rec.Code, rec.Header().Get("Location"))
 		}
 	}
 	rec := c.decide(&consoleSession{}, url.Values{"decision": {"approve"}}, nil)
@@ -187,13 +204,13 @@ func TestConsoleCardShowsRequestWithStrictHeadersAndNoScripts(t *testing.T) {
 		}
 	}
 	csp := rec.Header().Get("Content-Security-Policy")
-	for _, want := range []string{"default-src 'none'", "style-src 'self'", "form-action 'self'", "frame-ancestors 'none'", "base-uri 'none'"} {
+	for _, want := range []string{"default-src 'none'", "style-src 'self'", "img-src 'self'", "form-action 'self'", "frame-ancestors 'none'", "base-uri 'none'"} {
 		if !strings.Contains(csp, want) {
 			t.Errorf("CSP lacks %q: %s", want, csp)
 		}
 	}
-	if strings.Contains(csp, "unsafe") || strings.Contains(csp, "script-src") && !strings.Contains(csp, "script-src 'none'") {
-		t.Errorf("CSP allows scripts: %s", csp)
+	if strings.Contains(csp, "unsafe") || strings.Contains(csp, "data:") || strings.Contains(csp, "script-src") && !strings.Contains(csp, "script-src 'none'") {
+		t.Errorf("CSP allows scripts or data URLs: %s", csp)
 	}
 	if rec.Header().Get("Cache-Control") != "no-store" || rec.Header().Get("X-Content-Type-Options") != "nosniff" || rec.Header().Get("Referrer-Policy") != "no-referrer" {
 		t.Error("missing no-store / nosniff / no-referrer")
@@ -495,7 +512,7 @@ func TestConsoleNeverRendersACanary(t *testing.T) {
 	if !can.In(page("/console/approvals/" + shown.ID.String())) {
 		t.Fatal("positive control: a canary in a rendered field was not seen; the test proves nothing")
 	}
-	for _, p := range []string{"/console/login", "/console/approvals", "/console/approvals/" + hidden.ID.String(), "/console/console.css"} {
+	for _, p := range []string{"/console/login", "/console/approvals", "/console/approvals/" + hidden.ID.String(), "/console/console.css", "/favicon.svg", "/favicon.ico", "/apple-touch-icon.png"} {
 		if got := page(p); can.In(strings.ReplaceAll(got, can.Value(2), "")) {
 			t.Fatalf("%s leaks a canary", p)
 		}

@@ -1,4 +1,4 @@
-// Attacks against the Keep Server skeleton (MR !5): request_id handling,
+// Attacks against the Keep Server HTTP skeleton: request_id handling,
 // and the panic-recovery path exercised through the REAL router assembly
 // (api.NewRouter), rather than a hand-built mux — internal/api/api_test.go
 // already covers panic recovery through a purpose-built /panics route; this

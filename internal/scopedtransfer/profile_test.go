@@ -213,13 +213,19 @@ func TestProfileRegistryMatchesMigrations(t *testing.T) {
 	// These dispositions are security boundaries independent of the fixture.
 	for name, disposition := range map[string]Disposition{
 		"tokens": OmitCredentials, "console_sessions": OmitCredentials,
-		"keep_kek": RewrapRows, "keep_envelope": CopyRows,
+		"device_requests":                OmitCredentials,
+		"integration_connections":        OmitCredentials,
+		"integration_host_mappings":      OmitCredentials,
+		"integration_mapping_challenges": OmitCredentials,
+		"keep_kek":                       RewrapRows, "keep_envelope": CopyRows,
 		"mesh_events": CopyRows, "mesh_secret_nonces": CopyRows,
 		"mesh_agent_keys": CopyRows, "audit_records": CopyRows,
 		"org_ca": CopyRows, "runners": RequireEmpty, "enroll_tokens": RequireEmpty, "mesh_pending_installs": RequireEmpty,
 		"mesh_user_links": CopyRows, "mesh_gate_requests": RequireEmpty,
 		"mesh_rotator_pending_installs": RequireEmpty, "mesh_rotator_bindings": CopyRows,
 		"carrier_adoption_receipts": RequireEmpty,
+		"org_alert_channels":        RequireEmpty,
+		"rotation_incidents":        RequireEmpty,
 	} {
 		found := false
 		for _, policy := range policies {

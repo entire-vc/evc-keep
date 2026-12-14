@@ -6,7 +6,7 @@ import {basename, dirname, isAbsolute, join, resolve} from 'node:path';
 // separately configured private mount must also have a size/memory bound.
 const tmpfs = 0x01021994;
 const allowance = 64 * 1024 * 1024, reserve = 64 * 1024 * 1024;
-const prefixes = new Set(['keep-intake-browser-', 'keep-input-page-', 'keep-mesh-ui-']);
+const prefixes = new Set(['keep-intake-browser-', 'keep-input-page-', 'keep-mesh-ui-', 'keep-console-login-']);
 const reasons = new Set(['admitted', 'not-configured', 'non-linux', 'shared-root',
   'invalid-root', 'not-private', 'not-tmpfs', 'low-space', 'unavailable',
   'timed-out', 'allocation-failed']);

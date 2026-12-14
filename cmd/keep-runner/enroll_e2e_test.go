@@ -1,15 +1,6 @@
 package main
 
-// This file drives the real, separately-compiled binaries this card ships
-// against each other over the network: `keep runner enroll-token` issues a
-// token, `keep-runner enroll` redeems it against a real running
-// keep-server, and the resulting credential is used to make one real mTLS
-// request back — the card's own acceptance criterion (a live run of
-// enroll-token, then keep-runner enroll, then an mTLS request), not a
-// simulation through httptest or a hand-built mux. It lives in cmd/keep-runner's own
-// package (not a separate test/e2e package) because verifying the saved
-// credential means calling internal/runner.Load, which the zone-internals
-// depguard rule only lets cmd/keep-server and cmd/keep-runner import.
+// Exercise the compiled Keep binaries over TLS with a disposable Postgres database.
 
 import (
 	"bytes"
@@ -18,17 +9,19 @@ import (
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
-	"crypto/x509/pkix"
 	"encoding/base64"
 	"encoding/json"
+	"encoding/pem"
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -107,22 +100,131 @@ func e2eWaitForListening(t *testing.T, out *e2eSyncBuffer, timeout time.Duration
 	t.Fatalf("keep-server did not report listening within %s: %q", timeout, out.String())
 }
 
-func e2eCSR(t *testing.T, host string) []byte {
+func e2eServerTLS(t *testing.T, dir string) (string, string, *x509.CertPool) {
 	t.Helper()
-	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	pub, key, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
-		t.Fatalf("generate key: %v", err)
+		t.Fatal("generate listener key")
 	}
-	der, err := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{Subject: pkix.Name{CommonName: host}, PublicKey: pub}, priv)
+	defer clear(key)
+	tmpl := &x509.Certificate{
+		IPAddresses: []net.IP{net.IPv4(127, 0, 0, 1)},
+		NotBefore:   time.Now().Add(-time.Minute), NotAfter: time.Now().Add(time.Hour),
+		KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, pub, key)
 	if err != nil {
-		t.Fatalf("create CSR: %v", err)
+		t.Fatal("sign listener certificate")
 	}
-	return der
+	keyDER, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		t.Fatal("encode listener key")
+	}
+	defer clear(keyDER)
+	certPath, keyPath := filepath.Join(dir, "listener.pem"), filepath.Join(dir, "listener-key.pem")
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER})
+	defer clear(keyPEM)
+	if os.WriteFile(certPath, certPEM, 0600) != nil || os.WriteFile(keyPath, keyPEM, 0600) != nil {
+		t.Fatal("write listener TLS fixture")
+	}
+	roots := x509.NewCertPool()
+	if !roots.AppendCertsFromPEM(certPEM) {
+		t.Fatal("load listener trust fixture")
+	}
+	return certPath, keyPath, roots
 }
 
-// TestRunnerEnrollmentLiveRoundTrip is the card's acceptance criterion:
-// enroll-token → keep-runner enroll → a real mTLS request, run against the
-// actual compiled binaries and a real Postgres, not a simulation.
+func e2eSecondSource(t *testing.T, backend string) *net.TCPAddr {
+	t.Helper()
+	candidates := []net.IP{net.IPv4(127, 0, 0, 2)}
+	// Darwin may require an explicit loopback alias. Use an existing local
+	// IPv4 source address in that case, without changing host networking.
+	addrs, _ := net.InterfaceAddrs()
+	for _, addr := range addrs {
+		if network, ok := addr.(*net.IPNet); ok && network.IP.To4() != nil && !network.IP.IsLoopback() {
+			candidates = append(candidates, network.IP)
+		}
+	}
+	for _, ip := range candidates {
+		source := &net.TCPAddr{IP: ip}
+		dialer := net.Dialer{LocalAddr: source, Timeout: time.Second}
+		probe, err := dialer.DialContext(t.Context(), "tcp4", backend)
+		if err == nil {
+			_ = probe.Close()
+			return source
+		}
+	}
+	t.Fatal("cannot connect to the listener from a second local IPv4 source")
+	return nil
+}
+
+// Forward one connection as raw TCP. The runner sees the original TLS
+// certificate, and Keep sees the proxy's second source address.
+func e2ePassthrough(t *testing.T, backend string, source *net.TCPAddr) (string, <-chan error) {
+	t.Helper()
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal("listen for passthrough")
+	}
+	t.Cleanup(func() { _ = listener.Close() })
+	result := make(chan error, 1)
+	go func() {
+		downstream, err := listener.Accept()
+		if err != nil {
+			result <- err
+			return
+		}
+		defer func() { _ = downstream.Close() }()
+		dialer := net.Dialer{LocalAddr: source, Timeout: time.Second}
+		upstream, err := dialer.DialContext(t.Context(), "tcp4", backend)
+		if err != nil {
+			result <- err
+			return
+		}
+		defer func() { _ = upstream.Close() }()
+		deadline := time.Now().Add(50 * time.Second)
+		_ = upstream.SetDeadline(deadline)
+		_ = downstream.SetDeadline(deadline)
+		go func() {
+			_, _ = io.Copy(upstream, downstream)
+			_ = upstream.(*net.TCPConn).CloseWrite()
+		}()
+		// The CLI checks the full TLS response. Either side may close its
+		// socket when the short-lived runner process exits.
+		_, _ = io.Copy(downstream, upstream)
+		result <- nil
+	}()
+	return "https://" + listener.Addr().String(), result
+}
+
+func e2eCheckLeaf(t *testing.T, der, caDER []byte, org uuid.UUID, runnerID, host string, issuedAt time.Time) *x509.Certificate {
+	t.Helper()
+	leaf, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal("parse runner certificate")
+	}
+	ca, err := x509.ParseCertificate(caDER)
+	if err != nil {
+		t.Fatal("parse runner CA")
+	}
+	roots := x509.NewCertPool()
+	roots.AddCert(ca)
+	if _, err := leaf.Verify(x509.VerifyOptions{Roots: roots, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}}); err != nil {
+		t.Fatal("runner certificate failed its organization CA or ClientAuth check")
+	}
+	if leaf.PublicKeyAlgorithm != x509.Ed25519 || leaf.SignatureAlgorithm != x509.PureEd25519 ||
+		len(leaf.Subject.Organization) != 1 || leaf.Subject.Organization[0] != org.String() ||
+		leaf.Subject.CommonName != runnerID || len(leaf.DNSNames) != 1 || leaf.DNSNames[0] != host {
+		t.Fatal("runner certificate algorithm or identity changed")
+	}
+	got := leaf.NotAfter.Sub(issuedAt)
+	if got < 30*24*time.Hour-time.Second || got > 30*24*time.Hour+time.Minute {
+		t.Errorf("runner certificate expires in %v, want 30 days from issuance", got)
+	}
+	return leaf
+}
+
 func TestRunnerEnrollmentLiveRoundTrip(t *testing.T) {
 	serverBin := buildBinary(t, "github.com/entire-vc/evc-keep/cmd/keep-server", "keep-server")
 	keepBin := buildBinary(t, "github.com/entire-vc/evc-keep/cmd/keep", "keep")
@@ -196,6 +298,7 @@ func TestRunnerEnrollmentLiveRoundTrip(t *testing.T) {
 		t.Fatalf("write policy: %v", err)
 	}
 	credDir := filepath.Join(dir, "cred")
+	certPath, keyPathTLS, serverRoots := e2eServerTLS(t, dir)
 
 	httpAddr := e2eFreeAddr(t)
 	runnerAddr := e2eFreeAddr(t)
@@ -219,7 +322,9 @@ func TestRunnerEnrollmentLiveRoundTrip(t *testing.T) {
 		"KEEP_DATABASE_URL="+roleDSN,
 		"KEEP_HTTP_ADDR="+httpAddr,
 		"KEEP_RUNNER_ADDR="+runnerAddr,
-		"KEEP_DEV_EPHEMERAL_TLS=1",
+		"KEEP_SERVER_TLS_CERT_FILE="+certPath,
+		"KEEP_SERVER_TLS_KEY_FILE="+keyPathTLS,
+		"KEEP_DEV_EPHEMERAL_TLS=0",
 	)
 	var serverOut e2eSyncBuffer
 	serverCmd.Stdout = &serverOut
@@ -238,7 +343,7 @@ func TestRunnerEnrollmentLiveRoundTrip(t *testing.T) {
 	// Step 1: admin issues a one-time enrollment token via the real `keep`
 	// binary.
 	issueCmd := exec.Command(keepBin, "runner", "enroll-token", //nolint:gosec // G204: keepBin is this test's own build output
-		"-host", host, "-policy", policyPath, "-server", serverURL, "-ttl", "1m", "-insecure-skip-verify")
+		"-host", host, "-policy", policyPath, "-server", serverURL, "-ttl", "1m", "-server-ca", certPath)
 	issueCmd.Env = append(os.Environ(), "KEEP_ADMIN_TOKEN="+adminToken)
 	var issueStdout, issueStderr bytes.Buffer
 	issueCmd.Stdout = &issueStdout
@@ -259,11 +364,12 @@ func TestRunnerEnrollmentLiveRoundTrip(t *testing.T) {
 	// Step 2: the runner redeems the token via the real `keep-runner`
 	// binary, key pair generated on this host, only the CSR leaving it.
 	enrollCmd := exec.Command(runnerBin, "enroll", //nolint:gosec // G204: runnerBin is this test's own build output
-		"-host", host, "-server", serverURL, "-policy", policyPath, "-cred-dir", credDir, "-insecure-skip-verify")
+		"-host", host, "-server", serverURL, "-policy", policyPath, "-cred-dir", credDir, "-server-ca", certPath)
 	enrollCmd.Stdin = strings.NewReader(token + "\n")
 	var enrollStdout, enrollStderr bytes.Buffer
 	enrollCmd.Stdout = &enrollStdout
 	enrollCmd.Stderr = &enrollStderr
+	enrolledAt := time.Now()
 	if err := enrollCmd.Run(); err != nil {
 		t.Fatalf("keep-runner enroll: %v\nstderr: %s", err, enrollStderr.String())
 	}
@@ -286,7 +392,7 @@ func TestRunnerEnrollmentLiveRoundTrip(t *testing.T) {
 	// error is most likely to slip a raw value) must not leak it either.
 	reuseCredDir := filepath.Join(t.TempDir(), "runner-cred-reuse")
 	reuseCmd := exec.Command(runnerBin, "enroll", //nolint:gosec // G204: runnerBin is this test's own build output
-		"-host", host, "-server", serverURL, "-policy", policyPath, "-cred-dir", reuseCredDir, "-insecure-skip-verify")
+		"-host", host, "-server", serverURL, "-policy", policyPath, "-cred-dir", reuseCredDir, "-server-ca", certPath)
 	reuseCmd.Stdin = strings.NewReader(token + "\n")
 	var reuseStdout, reuseStderr bytes.Buffer
 	reuseCmd.Stdout = &reuseStdout
@@ -341,43 +447,111 @@ func TestRunnerEnrollmentLiveRoundTrip(t *testing.T) {
 		t.Fatal("runner still rejected credential after restoring mode 0600")
 	}
 
-	// Step 3: a real mTLS request using the credential keep-runner just
-	// saved — the live round trip's final leg. renew presents the
-	// enrolled client certificate; the server must accept it and resolve
-	// org/runner/host from the certificate alone.
-	clientCert := tls.Certificate{Certificate: [][]byte{cred.CertDER}, PrivateKey: cred.Key}
-	client := &http.Client{
-		Timeout: 30 * time.Second,
-		Transport: &http.Transport{
-			TLSClientConfig: &tls.Config{
-				Certificates:       []tls.Certificate{clientCert},
-				InsecureSkipVerify: true, //nolint:gosec // G402: this test's own client trusts the ephemeral dev listener cert, same as keep-runner enroll's -insecure-skip-verify above
-			},
-		},
-	}
-	renewCSR := e2eCSR(t, host)
-	renewBody, err := json.Marshal(map[string]any{"csr": renewCSR})
+	// The actual runner long-polls through a byte-for-byte L4 proxy after
+	// enrolling directly. Keep sees a different TCP source for the same ID.
+	initial, err := x509.ParseCertificate(cred.CertDER)
 	if err != nil {
-		t.Fatalf("marshal renew body: %v", err)
+		t.Fatal("parse enrolled runner certificate")
 	}
-	resp, err := client.Post(serverURL+"/runners/renew", "application/json", bytes.NewReader(renewBody))
+	runnerID := initial.Subject.CommonName
+	e2eCheckLeaf(t, cred.CertDER, cred.CACertDER, org, runnerID, host, enrolledAt)
+	source := e2eSecondSource(t, runnerAddr)
+	proxyURL, proxyResult := e2ePassthrough(t, runnerAddr, source)
+	pollCtx, cancelPoll := context.WithTimeout(t.Context(), 45*time.Second)
+	defer cancelPoll()
+	poll := exec.CommandContext(pollCtx, runnerBin, "run", "-once", //nolint:gosec // Test-built binary and fixture paths.
+		"-server", proxyURL, "-server-ca", certPath, "-cred-dir", credDir, "-policy", policyPath)
+	start := time.Now()
+	if err := poll.Run(); err != nil {
+		t.Fatalf("keep-runner long poll through passthrough failed: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed < 24*time.Second {
+		t.Fatalf("empty long poll ended after %s, want about 25 seconds", elapsed)
+	}
+	if err := <-proxyResult; err != nil {
+		t.Fatal("TCP passthrough failed")
+	}
+
+	dialer := &net.Dialer{LocalAddr: source, Timeout: 3 * time.Second}
+	newClient := func(certDER []byte, key ed25519.PrivateKey) *http.Client {
+		tlsConfig := &tls.Config{RootCAs: serverRoots, MinVersion: tls.VersionTLS13}
+		if certDER != nil {
+			tlsConfig.Certificates = []tls.Certificate{{Certificate: [][]byte{certDER}, PrivateKey: key}}
+		}
+		client := &http.Client{Timeout: 40 * time.Second, Transport: &http.Transport{
+			DialContext: dialer.DialContext, TLSClientConfig: tlsConfig,
+		}}
+		t.Cleanup(client.CloseIdleConnections)
+		return client
+	}
+	do := func(ctx context.Context, client *http.Client, method, path string, body []byte, want int) []byte {
+		t.Helper()
+		req, err := http.NewRequestWithContext(ctx, method, serverURL+path, bytes.NewReader(body))
+		if err != nil {
+			t.Fatal("build lifecycle request")
+		}
+		if body != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		res, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("%s %s: %v", method, path, err)
+		}
+		defer func() { _ = res.Body.Close() }()
+		if res.StatusCode != want {
+			t.Fatalf("%s %s returned %d, want %d", method, path, res.StatusCode, want)
+		}
+		raw, err := io.ReadAll(res.Body)
+		if err != nil {
+			t.Fatal("read lifecycle response")
+		}
+		return raw
+	}
+	jobsPath := "/runners/jobs/next"
+	do(t.Context(), newClient(nil, nil), http.MethodGet, jobsPath, nil, http.StatusUnauthorized)
+	client := newClient(cred.CertDER, cred.Key)
+	csr, err := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{}, cred.Key)
 	if err != nil {
-		t.Fatalf("mTLS renew request: %v", err)
+		t.Fatal("sign renewal CSR")
 	}
-	defer func() { _ = resp.Body.Close() }()
-	respBody, _ := io.ReadAll(resp.Body)
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("renew: status = %d: %s", resp.StatusCode, respBody)
+	renewBody, err := json.Marshal(struct {
+		CSR []byte `json:"csr"`
+	}{CSR: csr})
+	if err != nil {
+		t.Fatal("encode renewal CSR")
 	}
-	var renewRes struct {
+	renewedAt := time.Now()
+	var renewed struct {
 		RunnerID string `json:"runner_id"`
+		CertDER  []byte `json:"certificate"`
 	}
-	if err := json.Unmarshal(respBody, &renewRes); err != nil {
-		t.Fatalf("decode renew response: %v", err)
+	if err := json.Unmarshal(do(t.Context(), client, http.MethodPost, "/runners/renew", renewBody, http.StatusOK), &renewed); err != nil {
+		t.Fatal("decode runner renewal response")
 	}
-	if renewRes.RunnerID == "" {
-		t.Fatal("renew response carries no runner_id")
+	fresh := e2eCheckLeaf(t, renewed.CertDER, cred.CACertDER, org, runnerID, host, renewedAt)
+	if renewed.RunnerID != runnerID || fresh.SerialNumber.Cmp(initial.SerialNumber) == 0 {
+		t.Fatal("renewal changed runner identity or reused its old certificate serial")
 	}
+
+	do(t.Context(), client, http.MethodGet, jobsPath, nil, http.StatusUnauthorized)
+	freshClient := newClient(renewed.CertDER, cred.Key)
+	do(t.Context(), freshClient, http.MethodGet, jobsPath, nil, http.StatusNoContent)
+	revoke := exec.CommandContext(t.Context(), keepBin, "runner", "revoke", //nolint:gosec // Test-built binary and fixture paths.
+		"-server", serverURL, "-server-ca", certPath, runnerID)
+	revoke.Env = append(os.Environ(), "KEEP_ADMIN_TOKEN="+adminToken)
+	if err := revoke.Run(); err != nil {
+		t.Fatalf("keep runner revoke failed: %v", err)
+	}
+	var reused atomic.Bool
+	traced := httptrace.WithClientTrace(t.Context(), &httptrace.ClientTrace{
+		GotConn: func(info httptrace.GotConnInfo) { reused.Store(info.Reused) },
+	})
+	do(traced, freshClient, http.MethodGet, jobsPath, nil, http.StatusUnauthorized)
+	if !reused.Load() {
+		t.Fatal("revocation was not checked on the existing TLS connection")
+	}
+	do(t.Context(), freshClient, http.MethodPost, "/runners/renew", renewBody, http.StatusUnauthorized)
+	t.Log("enrolled directly, polled through TCP passthrough from a second address, renewed, and received 401 after revocation")
 
 	cancel()
 	_ = serverCmd.Wait()

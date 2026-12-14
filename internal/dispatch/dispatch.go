@@ -38,14 +38,21 @@ type MaterialIssuer interface {
 	SealMaterial(context.Context, Snapshot, []byte) (runnerproto.ValueEnvelope, error)
 }
 type Service struct {
-	pool    *pgxpool.Pool
-	journal audit.TransactionalJournaler
-	signer  Signer
-	issuer  MaterialIssuer
+	pool         *pgxpool.Pool
+	journal      audit.TransactionalJournaler
+	signer       Signer
+	issuer       MaterialIssuer
+	versionPairs registry.ExecVersionPairPolicy
 }
 
 func New(pool *pgxpool.Pool, journal audit.TransactionalJournaler, signer Signer, issuer MaterialIssuer) *Service {
 	return &Service{pool: pool, journal: journal, signer: signer, issuer: issuer}
+}
+
+// WithExecVersionPairPolicy sets the server opt-in for version pair delivery.
+func (s *Service) WithExecVersionPairPolicy(policy registry.ExecVersionPairPolicy) *Service {
+	s.versionPairs = policy
+	return s
 }
 
 // Poll waits without retaining a database transaction between attempts. The
@@ -69,26 +76,26 @@ func (s *Service) Poll(ctx context.Context, p mtls.Principal) (runnerproto.Signe
 	}
 }
 
-func (s *Service) begin(ctx context.Context, p mtls.Principal) (pgx.Tx, []byte, error) {
+func (s *Service) begin(ctx context.Context, p mtls.Principal) (pgx.Tx, registry.DeliveryTrust, error) {
 	if s == nil || s.pool == nil || s.journal == nil || s.signer == nil || s.issuer == nil {
-		return nil, nil, ErrUnavailable
+		return nil, registry.DeliveryTrust{}, ErrUnavailable
 	}
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
-		return nil, nil, ErrUnavailable
+		return nil, registry.DeliveryTrust{}, ErrUnavailable
 	}
 	d, err := registry.NewRepo(s.pool).GetDeliveryTrustTx(ctx, tx, p.OrgID, p.RunnerID)
 	if err != nil {
 		_ = tx.Rollback(ctx)
-		return nil, nil, ErrNotFound
+		return nil, registry.DeliveryTrust{}, ErrNotFound
 	}
 	var live bool
 	err = tx.QueryRow(ctx, `SELECT cert_serial=$3 AND cert_not_after>clock_timestamp() AND revoked_at IS NULL FROM runners WHERE org_id=$1 AND id=$2`, p.OrgID, p.RunnerID, p.Serial).Scan(&live)
 	if err != nil || !live {
 		_ = tx.Rollback(ctx)
-		return nil, nil, ErrNotFound
+		return nil, registry.DeliveryTrust{}, ErrNotFound
 	}
-	return tx, d.HPKEPublicKey, nil
+	return tx, d, nil
 }
 
 const snapshotColumns = `job_payload,secret_id,version_id,store_owner_scope_level,store_owner_scope_id,secret_scope_level,secret_scope_id,provider_ref,provider_version,request_id`
@@ -150,12 +157,12 @@ func (s *Service) Material(ctx context.Context, p mtls.Principal, id string) (ru
 	if err != nil {
 		return runnerproto.ValueEnvelope{}, ErrNotFound
 	}
-	tx, recipient, err := s.begin(ctx, p)
+	tx, trust, err := s.begin(ctx, p)
 	if err != nil {
 		return runnerproto.ValueEnvelope{}, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	if env, found, err := s.discoverMaterial(ctx, tx, p, jobID, recipient); found || err != nil {
+	if env, found, err := s.discoverMaterial(ctx, tx, p, jobID, trust.HPKEPublicKey); found || err != nil {
 		return env, err
 	}
 	snap, err := readSnapshot(tx.QueryRow(ctx, `UPDATE deployment_jobs SET material_issued_at=clock_timestamp()
@@ -169,10 +176,30 @@ func (s *Service) Material(ctx context.Context, p mtls.Principal, id string) (ru
 	if snap.Job.JobID != id || snap.Job.Action == runnerproto.ActionDiscover || (!snap.Job.NeedsValue() && !snap.Job.NeedsFingerprintKey()) {
 		return runnerproto.ValueEnvelope{}, ErrNotFound
 	}
+	// The signed job freezes the class in Secret.Scope. The builtin issuer
+	// also requires the live catalog row to still have that class.
+	if snap.Job.Exec.HasVersionPair() && !s.versionPairs.Allows(snap.Job.Secret.Scope, trust.AttrsKnown, trust.UIDShared, trust.HostLabels) {
+		return runnerproto.ValueEnvelope{}, ErrNotFound
+	}
+	record, err := s.journal.AppendTx(ctx, tx, audit.Record{
+		RequestID: snap.RequestID,
+		OrgID:     p.OrgID.String(),
+		Scope:     snap.SecretScope.String(),
+		Actor:     audit.Actor{Type: audit.ActorRunner, ID: p.RunnerID.String(), Via: audit.ViaAPI},
+		Intent:    audit.Intent{Reason: audit.NewReason("job=" + snap.Job.JobID)},
+		Action:    audit.ActionSecretMaterialIssued,
+		Secret:    audit.SecretRef{ID: snap.SecretID.String(), Name: snap.Job.Secret.Name, Version: snap.Job.ExpectedVersion},
+		Target:    audit.Target{RunnerID: p.RunnerID.String(), Kind: string(snap.Job.Target.Kind), Path: snap.Job.Target.Path},
+		Result:    audit.Result{Status: audit.StatusOK},
+	})
+	if err != nil { // material audit must commit with issuance
+		return runnerproto.ValueEnvelope{}, ErrUnavailable
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return runnerproto.ValueEnvelope{}, ErrUnavailable
 	}
-	env, err := s.issuer.SealMaterial(ctx, snap, recipient)
+	s.journal.LogCommitted(ctx, record)
+	env, err := s.issuer.SealMaterial(ctx, snap, trust.HPKEPublicKey)
 	if err != nil {
 		return runnerproto.ValueEnvelope{}, ErrUnavailable
 	}

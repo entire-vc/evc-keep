@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/entire-vc/evc-keep/internal/apperr"
 	"github.com/entire-vc/evc-keep/internal/metatext"
 	"github.com/entire-vc/evc-keep/internal/tenancy"
 	"github.com/google/uuid"
@@ -22,6 +23,8 @@ type CreateRefInput struct {
 	Type        string
 	ProviderRef string
 	Description string // "" stored as SQL NULL
+	ExpiresAt   *time.Time
+	RotateEvery *int64 // interval in seconds, 1..2147483647, or nil
 	// StoreID overrides ResolveStore's own StoreBinding walk when set.
 	// Zero (uuid.Nil) means "resolve it".
 	StoreID uuid.UUID
@@ -53,6 +56,9 @@ type CreateRefInput struct {
 // still reads the chosen store's row FOR SHARE, for the separate store
 // TOCTOU finding it closes (see its own doc).
 func (c *Catalog) CreateRef(ctx context.Context, in CreateRefInput) (tenancy.SecretRef, error) {
+	if in.RotateEvery != nil && (*in.RotateEvery <= 0 || *in.RotateEvery > 2147483647) {
+		return tenancy.SecretRef{}, apperr.New(apperr.ClassInvalidArgument, "rotate_every must be integer seconds in 1..2147483647")
+	}
 	for _, field := range []struct {
 		name, value string
 		limit       int
@@ -150,11 +156,11 @@ func (c *Catalog) CreateRef(ctx context.Context, in CreateRefInput) (tenancy.Sec
 	var s tenancy.SecretRef
 	s.Scope = in.Scope
 	err = tx.QueryRow(ctx,
-		`INSERT INTO secrets (id, org_id, scope_level, scope_id, name, class, type, store_id, provider_ref, description)
-		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-		 RETURNING id, org_id, name, class, type, store_id, provider_ref, description, status, created_at, updated_at`,
-		id, in.Org, string(in.Scope.Level), in.Scope.ID, in.Name, in.Class, in.Type, storeID, in.ProviderRef, descPtr,
-	).Scan(&s.ID, &s.OrgID, &s.Name, &s.Class, &s.Type, &s.StoreID, &s.ProviderRef, &s.Description, &s.Status, &s.CreatedAt, &s.UpdatedAt)
+		`INSERT INTO secrets (id, org_id, scope_level, scope_id, name, class, type, store_id, provider_ref, description, expires_at, rotate_every)
+		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+		 RETURNING id, org_id, name, class, type, store_id, provider_ref, description, status, created_at, updated_at, expires_at, rotate_every`,
+		id, in.Org, string(in.Scope.Level), in.Scope.ID, in.Name, in.Class, in.Type, storeID, in.ProviderRef, descPtr, in.ExpiresAt, in.RotateEvery,
+	).Scan(&s.ID, &s.OrgID, &s.Name, &s.Class, &s.Type, &s.StoreID, &s.ProviderRef, &s.Description, &s.Status, &s.CreatedAt, &s.UpdatedAt, &s.ExpiresAt, &s.RotateEvery)
 	if err != nil {
 		if providerRefViolation(err) {
 			return tenancy.SecretRef{}, providerRefInUseError()
@@ -167,6 +173,7 @@ func (c *Catalog) CreateRef(ctx context.Context, in CreateRefInput) (tenancy.Sec
 	if err := tx.Commit(ctx); err != nil {
 		return tenancy.SecretRef{}, fmt.Errorf("catalog: commit create ref: %w", err)
 	}
+	s.RotationDueAt = s.ExpiresAt // a new reference has no current version yet
 	return s, nil
 }
 
@@ -174,7 +181,7 @@ func (c *Catalog) CreateRef(ctx context.Context, in CreateRefInput) (tenancy.Sec
 // that is internal/tenancy.Resolve's job), ordered by name.
 func (c *Catalog) List(ctx context.Context, org uuid.UUID, scope tenancy.Scope) ([]tenancy.SecretRef, error) {
 	rows, err := c.pool.Query(ctx,
-		`SELECT id, org_id, name, class, type, store_id, provider_ref, description, status, created_at, updated_at
+		`SELECT id, org_id, name, class, type, store_id, provider_ref, description, status, created_at, updated_at, `+tenancy.LifetimeColumns+`
 		 FROM secrets WHERE org_id = $1 AND scope_level = $2 AND scope_id = $3 ORDER BY name`,
 		org, string(scope.Level), scope.ID,
 	)
@@ -185,7 +192,7 @@ func (c *Catalog) List(ctx context.Context, org uuid.UUID, scope tenancy.Scope) 
 	var out []tenancy.SecretRef
 	for rows.Next() {
 		s := tenancy.SecretRef{Scope: scope}
-		if err := rows.Scan(&s.ID, &s.OrgID, &s.Name, &s.Class, &s.Type, &s.StoreID, &s.ProviderRef, &s.Description, &s.Status, &s.CreatedAt, &s.UpdatedAt); err != nil {
+		if err := rows.Scan(&s.ID, &s.OrgID, &s.Name, &s.Class, &s.Type, &s.StoreID, &s.ProviderRef, &s.Description, &s.Status, &s.CreatedAt, &s.UpdatedAt, &s.ExpiresAt, &s.RotateEvery, &s.RotationDueAt); err != nil {
 			return nil, fmt.Errorf("catalog: scan secret: %w", err)
 		}
 		out = append(out, s)
@@ -203,20 +210,31 @@ func (c *Catalog) List(ctx context.Context, org uuid.UUID, scope tenancy.Scope) 
 // the same way — a scope outside the caller's chain must never be
 // distinguishable from a scope that does not exist).
 func (c *Catalog) Meta(ctx context.Context, org, id uuid.UUID, reachable []tenancy.Scope) (tenancy.SecretRef, error) {
+	s, err := c.MetaInOrg(ctx, org, id)
+	if err != nil {
+		return tenancy.SecretRef{}, err
+	}
+	if !scopeReachable(s.Scope, reachable) {
+		return tenancy.SecretRef{}, notFoundByID(id)
+	}
+	return s, nil
+}
+
+// MetaInOrg looks up a secret by id within org without scope filtering.
+// Callers must enforce both [ScopeContains] and [PermissionsAt] on the
+// returned scope and answer [NotFoundByID] on denial.
+func (c *Catalog) MetaInOrg(ctx context.Context, org, id uuid.UUID) (tenancy.SecretRef, error) {
 	var s tenancy.SecretRef
 	err := c.pool.QueryRow(ctx,
-		`SELECT id, org_id, scope_level, scope_id, name, class, type, store_id, provider_ref, description, status, created_at, updated_at
+		`SELECT id, org_id, scope_level, scope_id, name, class, type, store_id, provider_ref, description, status, created_at, updated_at, `+tenancy.LifetimeColumns+`
 		 FROM secrets WHERE org_id = $1 AND id = $2`,
 		org, id,
-	).Scan(&s.ID, &s.OrgID, &s.Scope.Level, &s.Scope.ID, &s.Name, &s.Class, &s.Type, &s.StoreID, &s.ProviderRef, &s.Description, &s.Status, &s.CreatedAt, &s.UpdatedAt)
+	).Scan(&s.ID, &s.OrgID, &s.Scope.Level, &s.Scope.ID, &s.Name, &s.Class, &s.Type, &s.StoreID, &s.ProviderRef, &s.Description, &s.Status, &s.CreatedAt, &s.UpdatedAt, &s.ExpiresAt, &s.RotateEvery, &s.RotationDueAt)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return tenancy.SecretRef{}, notFoundByID(id)
 		}
 		return tenancy.SecretRef{}, fmt.Errorf("catalog: get secret meta: %w", err)
-	}
-	if !scopeReachable(s.Scope, reachable) {
-		return tenancy.SecretRef{}, notFoundByID(id)
 	}
 	return s, nil
 }
@@ -270,7 +288,7 @@ func (c *Catalog) AddVersion(ctx context.Context, org, secretID uuid.UUID, provi
 func (c *Catalog) ListVersions(ctx context.Context, org, secretID uuid.UUID) ([]SecretVersion, error) {
 	rows, err := c.pool.Query(ctx,
 		`SELECT id, org_id, secret_id, provider_version, fingerprint, length, disabled, created_at
-		 FROM secret_versions WHERE org_id = $1 AND secret_id = $2 ORDER BY created_at DESC`,
+		 FROM secret_versions WHERE org_id = $1 AND secret_id = $2 ORDER BY created_at DESC, id DESC`,
 		org, secretID,
 	)
 	if err != nil {

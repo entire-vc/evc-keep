@@ -248,3 +248,166 @@ func TestRegisterCarrierSchemaRequiresTheDestination(t *testing.T) {
 		t.Fatalf("required arguments: %s, want %s", got, want)
 	}
 }
+
+func verifyCarrierServer(t *testing.T, target map[string]any) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"ok":          true,
+			"request_id":  testRequest,
+			"fingerprint": "kfp1:k:abcdefghijklmnop",
+			"version":     "v1",
+			"carriers": []any{
+				map[string]any{
+					"id":                testRunnerID,
+					"host":              "web-1.example",
+					"runner_id":         testRunner2,
+					"target":            target,
+					"status":            "match",
+					"fingerprint_match": true,
+				},
+			},
+		})
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func TestVerifyCarriersAcceptsYAMLScalarTargetField(t *testing.T) {
+	maxField := strings.Repeat("a", 256)
+	for name, tc := range map[string]struct {
+		target    map[string]any
+		wantField string
+	}{
+		"yaml-scalar": {
+			target:    map[string]any{"kind": "yaml-scalar", "path": "/srv/keep-yaml-probe/config.yaml", "field": "service.token"},
+			wantField: "service.token",
+		},
+		"yaml-scalar-selector": {
+			target:    map[string]any{"kind": "yaml-scalar", "path": "/srv/keep-yaml-probe/config.json", "field": "agents[name=alpha].mesh_agent_key"},
+			wantField: "agents[name=alpha].mesh_agent_key",
+		},
+		"yaml-scalar-max-runes": {
+			target:    map[string]any{"kind": "yaml-scalar", "path": "/srv/keep-yaml-probe/config.yaml", "field": maxField},
+			wantField: maxField,
+		},
+		"legacy-env-file": {
+			target: map[string]any{"kind": "env-file", "path": "/etc/app/app.env"},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv := verifyCarrierServer(t, tc.target)
+			got := answers(t, session(t, newTestServer(t, srv.URL, "tok"), call(1, "verify_carriers", map[string]any{"secret": "db-password"})))
+			text := got[0].Result.Content[0].Text
+			if got[0].Result.IsError {
+				t.Fatalf("valid verify_carriers reply was refused: %s", text)
+			}
+			var decoded struct {
+				Carriers []struct {
+					Target map[string]any `json:"target"`
+				} `json:"carriers"`
+			}
+			if err := json.Unmarshal([]byte(text), &decoded); err != nil || len(decoded.Carriers) != 1 {
+				t.Fatalf("unexpected decoded payload: %s (err=%v)", text, err)
+			}
+			tg := decoded.Carriers[0].Target
+			if tg["kind"] != tc.target["kind"] || tg["path"] != tc.target["path"] {
+				t.Fatalf("target kind/path changed: got %v, want %v", tg, tc.target)
+			}
+			if tc.wantField == "" {
+				if _, exists := tg["field"]; exists {
+					t.Fatalf("legacy target unexpectedly emitted field: %s", text)
+				}
+			} else if tg["field"] != tc.wantField {
+				t.Fatalf("target.field mismatch: got %v, want %q (raw=%s)", tg["field"], tc.wantField, text)
+			}
+		})
+	}
+}
+
+func TestVerifyCarriersRefusesInvalidTargetFieldWithoutEcho(t *testing.T) {
+	c := canary.New()
+	value := c.Value(1)
+	requireDetectorSees(t, c, "x "+value)
+	for name, target := range map[string]map[string]any{
+		"yaml-scalar-omitted-field": {"kind": "yaml-scalar", "path": "/srv/app/config.yaml"},
+		"yaml-scalar-empty-field":   {"kind": "yaml-scalar", "path": "/srv/app/config.yaml", "field": ""},
+		"yaml-scalar-control-nl":    {"kind": "yaml-scalar", "path": "/srv/app/config.yaml", "field": "service.\n" + value},
+		"yaml-scalar-control-nul":   {"kind": "yaml-scalar", "path": "/srv/app/config.yaml", "field": "service.\x00" + value},
+		"yaml-scalar-over-256":      {"kind": "yaml-scalar", "path": "/srv/app/config.yaml", "field": strings.Repeat("a", 257) + value},
+		"yaml-scalar-257-runes":     {"kind": "yaml-scalar", "path": "/srv/app/config.yaml", "field": strings.Repeat("a", 257)},
+		"yaml-scalar-multibyte-260": {"kind": "yaml-scalar", "path": "/srv/app/config.yaml", "field": strings.Repeat("\u00e9", 130)},
+		"yaml-scalar-space-dsn":     {"kind": "yaml-scalar", "path": "/srv/app/config.yaml", "field": "Bearer " + value},
+		"yaml-scalar-line-sep":      {"kind": "yaml-scalar", "path": "/srv/app/config.yaml", "field": "service.\u2028" + value},
+		"yaml-scalar-bad-selector":  {"kind": "yaml-scalar", "path": "/srv/app/config.yaml", "field": "agents[*]." + value},
+		"yaml-scalar-object-field":  {"kind": "yaml-scalar", "path": "/srv/app/config.yaml", "field": map[string]any{"v": value}},
+		"yaml-scalar-number-field":  {"kind": "yaml-scalar", "path": "/srv/app/config.yaml", "field": 123},
+		"env-file-with-field":       {"kind": "env-file", "path": "/etc/app/app.env", "field": value},
+		"launchd-env-with-field":    {"kind": "launchd-env", "path": "/Library/LaunchDaemons/app.plist", "field": value},
+		"unknown-target-field-yaml": {"kind": "yaml-scalar", "path": "/srv/app/config.yaml", "field": "service.token", "value": value},
+		"unknown-target-field-env":  {"kind": "env-file", "path": "/etc/app/app.env", "extra": value},
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv := verifyCarrierServer(t, target)
+			out := session(t, newTestServer(t, srv.URL, "tok"), call(1, "verify_carriers", map[string]any{"secret": "db-password"}))
+			if !strings.Contains(out, `"isError":true`) || !strings.Contains(out, "unexpected shape") {
+				t.Fatalf("invalid target was not refused: %s", out)
+			}
+			if c.In(out) {
+				t.Fatalf("canary echoed in refusal: %s", out)
+			}
+		})
+	}
+}
+
+func TestRegisterCarrierTargetFieldContract(t *testing.T) {
+	c := canary.New()
+	value := c.Value(1)
+	requireDetectorSees(t, c, "x "+value)
+	t.Run("yaml-scalar-valid", func(t *testing.T) {
+		var s seen
+		srv := carrierServer(t, &s, map[string]any{
+			"target": map[string]any{"kind": "yaml-scalar", "path": "/srv/app/config.yaml", "field": "service.token"},
+		})
+		args := carrierArgs()
+		args["target_kind"] = "yaml-scalar"
+		args["target_path"] = "/srv/app/config.yaml"
+		args["target_field"] = "service.token"
+		got := answers(t, session(t, newTestServer(t, srv.URL, "tok"), call(1, "register_carrier", args)))
+		text := got[0].Result.Content[0].Text
+		if got[0].Result.IsError || !strings.Contains(text, `"field":"service.token"`) {
+			t.Fatalf("valid yaml-scalar register_carrier reply refused or dropped field: %s", text)
+		}
+	})
+	t.Run("legacy-env-file-omits-field", func(t *testing.T) {
+		var s seen
+		srv := carrierServer(t, &s, nil)
+		got := answers(t, session(t, newTestServer(t, srv.URL, "tok"), call(1, "register_carrier", carrierArgs())))
+		text := got[0].Result.Content[0].Text
+		if got[0].Result.IsError || strings.Contains(text, `"field"`) {
+			t.Fatalf("legacy env-file register_carrier reply unexpected: %s", text)
+		}
+	})
+	for name, target := range map[string]map[string]any{
+		"yaml-scalar-omitted-field": {"kind": "yaml-scalar", "path": "/srv/app/config.yaml"},
+		"yaml-scalar-control-char":  {"kind": "yaml-scalar", "path": "/srv/app/config.yaml", "field": "k\n" + value},
+		"yaml-scalar-over-256":      {"kind": "yaml-scalar", "path": "/srv/app/config.yaml", "field": strings.Repeat("a", 257) + value},
+		"env-file-with-field":       {"kind": "env-file", "path": "/etc/app/app.env", "field": value},
+		"unknown-target-field":      {"kind": "yaml-scalar", "path": "/srv/app/config.yaml", "field": "service.token", "value": value},
+		"empty-target-kind":         {"kind": "", "path": "/etc/app/app.env"},
+		"empty-target-path":         {"kind": "env-file", "path": ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var s seen
+			srv := carrierServer(t, &s, map[string]any{"target": target})
+			out := session(t, newTestServer(t, srv.URL, "tok"), call(1, "register_carrier", carrierArgs()))
+			if !strings.Contains(out, `"isError":true`) || !strings.Contains(out, "unexpected shape") {
+				t.Fatalf("invalid target in register_carrier reply was not refused: %s", out)
+			}
+			if c.In(out) {
+				t.Fatalf("canary echoed in register_carrier refusal: %s", out)
+			}
+		})
+	}
+}

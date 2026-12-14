@@ -14,16 +14,16 @@
       "approvals_via_mesh": { "type": "boolean", "title": "Approvals through Mesh cards", "default": true } } }
   },
   "capabilities": {
-    "api": ["workspaces:read", "projects:read", "members:read", "agents:read", "agent_keys:read", "tasks:write"],
+    "api": ["workspaces:read", "projects:read", "members:read", "agents:read", "tasks:write"],
     "events": ["workspace.member.added", "workspace.member.removed", "project.created", "project.updated", "agent.key.issued", "agent.key.revoked", "task.gate.decided"],
     "network": { "allowed_domains": ["{settings.keep_url}"], "reasoning": "calls to the Keep API" },
-    "ui": ["sidebar.item", "workspace.settings"],
+    "ui": ["sidebar.item"],
     "secrets": []
   },
   "external": {
     "base_url_setting": "keep_url", "health_path": "/healthz",
     "install_path": "/mesh/install", "events_path": "/mesh/events",
     "token_path": "/mesh/token",
-    "ui": { "sidebar.item": { "path": "/mesh/ui/secrets", "title": "Keep", "icon": "key" } }
+    "ui": { "sidebar.item": { "path": "/mesh/ui/secrets", "title": "Keep", "icon": "ShieldCheck" } }
   }
 }

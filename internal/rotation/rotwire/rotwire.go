@@ -9,7 +9,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"log/slog"
+	"fmt"
 	"time"
 
 	"github.com/entire-vc/evc-keep/internal/audit"
@@ -130,11 +130,17 @@ func (d *Deployer) carrier(ctx context.Context, ref rotation.Ref, id string) (ca
 	return carriers.Carrier{}, ErrRefused
 }
 
+// allowRotateCarrier reports whether c may be written by rotation. Adopted
+// carriers remain read-only until promoted by an approved deployment.
+func allowRotateCarrier(c carriers.Carrier) bool {
+	return c.TargetKind.SupportsAction(runnerproto.ActionDeploy) && c.Provenance != "adoption"
+}
+
 // lastTarget is the target of the newest delivery of this secret to the
 // carrier's destination: it carries the mode and owner the consumer needs,
 // which the carrier row does not keep.
 func (d *Deployer) lastTarget(ctx context.Context, c carriers.Carrier) (runnerproto.Target, error) {
-	if !c.TargetKind.SupportsAction(runnerproto.ActionDeploy) {
+	if !allowRotateCarrier(c) {
 		return runnerproto.Target{}, ErrRefused
 	}
 	want, err := json.Marshal(struct {
@@ -167,6 +173,9 @@ func (d *Deployer) lastTarget(ctx context.Context, c carriers.Carrier) (runnerpr
 func deployRequestID(ctx context.Context, runID uuid.UUID, carrier string) string {
 	if rotation.IsRollback(ctx) {
 		return uuid.NewSHA1(runID, []byte("rollback-deploy/"+carrier)).String()
+	}
+	if attempt := rotation.DeployAttempt(ctx); attempt > 1 {
+		return uuid.NewSHA1(runID, []byte(fmt.Sprintf("deploy/%s/try/%d", carrier, attempt))).String()
 	}
 	return uuid.NewSHA1(runID, []byte("deploy/"+carrier)).String()
 }
@@ -267,24 +276,13 @@ func (d *Deployer) Verify(ctx context.Context, ref rotation.Ref, c rotation.Carr
 	case deployment.VerifyMatch:
 		return rotation.Report{Fingerprint: fp, Healthy: true}, nil
 	case deployment.VerifyMismatch:
-		// No fingerprint: the engine records fingerprint_mismatch.
-		return rotation.Report{Healthy: true}, nil
+		if line.ObservedFingerprint != "" {
+			return rotation.Report{Fingerprint: line.ObservedFingerprint, Healthy: true}, nil
+		}
+		// No observed fingerprint: the file or selector is absent on the host.
+		// Forward verify still rejects the empty fingerprint, while rollback of
+		// a carrier whose deploy failed can confirm the new key is not present.
+		return rotation.Report{Healthy: true, Absent: true}, nil
 	}
 	return rotation.Report{}, ErrRefused
-}
-
-// Incident implements rotation.Incident as one log line per event, ids and
-// closed classes only. The run row keeps whether an incident was opened.
-type Incident struct{ Log *slog.Logger }
-
-func (i Incident) Open(ctx context.Context, r rotation.IncidentRecord) error {
-	i.Log.ErrorContext(ctx, "rotation incident opened", "run_id", r.RunID.String(), "secret_id", r.Ref.SecretID.String(),
-		"error_class", string(r.Class))
-	return nil
-}
-
-func (i Incident) Resolve(ctx context.Context, r rotation.IncidentRecord) error {
-	i.Log.InfoContext(ctx, "rotation incident resolved", "run_id", r.RunID.String(), "secret_id", r.Ref.SecretID.String(),
-		"error_class", string(r.Class))
-	return nil
 }

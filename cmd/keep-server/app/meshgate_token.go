@@ -68,15 +68,70 @@ func (s vaultGateToken) Token(ctx context.Context) (string, error) {
 }
 
 // sameOrigin reports whether a and b are absolute URLs with the same scheme
-// and host (port included), compared without regard to case.
+// and host (port included), compared after ASCII case folding (A-Z only). A host with a
+// byte outside ASCII is never the same origin: net/http dials it after IDNA
+// mapping, where hosts equal under Unicode case folding (straße and straẞe,
+// βόλος and βόλοσ, K and k) are different names. url.Parse has already decoded
+// percent-encoding in the host, so an escaped byte is caught too. An IDN
+// installation is written in punycode (xn--…), which is ASCII. A scoped IPv6
+// host is never the same origin either (see originHost).
 func sameOrigin(a, b string) bool {
 	ua, err := url.Parse(a)
-	if err != nil || ua.Host == "" {
+	if err != nil || !originHost(ua.Host) {
 		return false
 	}
 	ub, err := url.Parse(b)
-	if err != nil || ub.Host == "" {
+	if err != nil || !originHost(ub.Host) {
 		return false
 	}
-	return strings.EqualFold(ua.Scheme, ub.Scheme) && strings.EqualFold(ua.Host, ub.Host)
+	return asciiEqualFold(ua.Scheme, ub.Scheme) && asciiEqualFold(ua.Host, ub.Host)
+}
+
+// originHost reports whether h, a url.URL Host, can be compared as an origin:
+// not empty, plain ASCII and without '%'. After url.Parse a '%' in the host is
+// either the zone of a scoped IPv6 address ([fe80::1%en0]) or a decoded %25 in
+// a name. A zone is an interface name, which can be case-sensitive, so an ASCII
+// fold would equate two interfaces; a name with '%' is no DNS name to compare.
+func originHost(h string) bool {
+	return h != "" && plainASCII(h) && strings.IndexByte(h, '%') < 0
+}
+
+// asciiEqualFold reports whether a and b are equal after folding A-Z to a-z,
+// byte by byte. Unlike strings.EqualFold it never applies Unicode folding.
+func asciiEqualFold(a, b string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := 0; i < len(a); i++ {
+		if asciiLower(a[i]) != asciiLower(b[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func asciiLower(c byte) byte {
+	if 'A' <= c && c <= 'Z' {
+		return c + ('a' - 'A')
+	}
+	return c
+}
+
+// plainASCII reports whether s has no byte at or above 0x80.
+func plainASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 0x80 {
+			return false
+		}
+	}
+	return true
+}
+
+// RotatorTokenSource is what a plugin gets of the sealed Mesh service token for
+// agent-key rotation: the token self-rotation keeps current in the
+// organisation's store. Token unseals it anew on every call, so the token a
+// self-rotation activated is used by the next call without a restart. The
+// caller must not keep, log or format the text.
+type RotatorTokenSource interface {
+	Token(ctx context.Context) (string, error)
 }

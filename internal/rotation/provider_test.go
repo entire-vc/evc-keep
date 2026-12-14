@@ -212,11 +212,12 @@ func (s *evStore) Disable(ctx context.Context, r provider.Ref) error {
 // evCollab is the carrier side: deploy, verify and incident, all logged.
 type evCollab struct {
 	*fakes
-	ev     *events
-	left   map[string]int // deploy failures left per carrier
-	always bool           // every deploy fails
-	fp     func() string
-	rbBad  map[string]bool // carriers that do not come back healthy on the old version
+	ev       *events
+	left     map[string]int // deploy failures left per carrier
+	always   bool           // every deploy fails
+	fp       func() string
+	rbBad    map[string]bool  // carriers that do not come back healthy on the old version
+	attempts map[string][]int // 1-based deploy attempts seen per carrier
 }
 
 func (c *evCollab) Deploy(ctx context.Context, _ Ref, _ uuid.UUID, car Carrier, _ string) error {
@@ -227,6 +228,10 @@ func (c *evCollab) Deploy(ctx context.Context, _ Ref, _ uuid.UUID, car Carrier, 
 	c.ev.add("deploy " + car.ID)
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.attempts == nil {
+		c.attempts = map[string][]int{}
+	}
+	c.attempts[car.ID] = append(c.attempts[car.ID], DeployAttempt(ctx))
 	if c.always {
 		return errors.New("deploy refused")
 	}
@@ -388,6 +393,13 @@ func TestProviderForwardOnlySealsAtPrepareAndRetriesLayout(t *testing.T) {
 	}
 	if ev.count("deploy "+cid(1)) != 3 {
 		t.Fatalf("layout tried %d times, want 3: %v", ev.count("deploy "+cid(1)), ev.all())
+	}
+	gotAttempts := p.col.attempts[cid(1)]
+	if len(gotAttempts) != 3 || gotAttempts[0] != 1 || gotAttempts[1] != 2 || gotAttempts[2] != 3 {
+		t.Fatalf("forward-only deploy attempts = %v, want [1 2 3]", gotAttempts)
+	}
+	if a2 := p.col.attempts[cid(2)]; len(a2) != 1 || a2[0] != 1 {
+		t.Fatalf("carrier 2 deploy attempts = %v, want [1]", a2)
 	}
 	if ev.count("revoke") != 0 || ev.count("check") != 0 || ev.count("disable 1") != 1 {
 		t.Fatalf("forward-only run asked the provider to revoke, or kept the old version: %v", ev.all())

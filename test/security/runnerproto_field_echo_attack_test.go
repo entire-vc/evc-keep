@@ -1,5 +1,4 @@
-// Attack on pkg/runnerproto.Check (threat model §7.1, card
-// d037165f-369f-4ccc-8298-fbaf3c82c6ee): a deploy job's Target.Field is the
+// Attack on pkg/runnerproto.Check (threat model §7.1): a deploy job's Target.Field is the
 // field's *name* inside the consumer's file — chosen by whoever creates the
 // job, and that can be an agent. A consumer that reads that name as an
 // option of its own interpreter or loader echoes the value into its own
@@ -14,7 +13,7 @@
 //
 // This is written against pkg/runnerproto's exported API only, and it does
 // not attack the part of the contract that is easy to get right — a field
-// missing from a rule's Fields list (card d037165f's own tests cover that).
+// missing from a rule's Fields list (unit tests cover that).
 // It attacks the part that is easy to get wrong: a host policy whose Fields
 // list explicitly names the echo/loader field, the way a confused or
 // compromised administrator's config might. The refusal has to come from
@@ -52,7 +51,7 @@ func fieldEchoJobID(t *testing.T) string {
 // Validate would accept it: one rule per (kind, path), and — the point of
 // this file — a Fields list that DOES include the field under attack. The
 // question this file asks is not "did the administrator forget to list the
-// field" (card d037165f's own tests already cover an unlisted field), it is
+// field" (unit tests already cover an unlisted field), it is
 // "what if the administrator listed it": does the runner still refuse, on
 // its own, an echo/loader name the human config explicitly allowed.
 func fieldEchoPolicy(kind runnerproto.TargetKind, prefix string, fields ...string) runnerproto.HostPolicy {
@@ -142,7 +141,7 @@ func TestRunnerCheck_FieldNameEchoRefused(t *testing.T) {
 
 	// A field the rule's Fields list never mentions at all must already be
 	// refused for an unrelated reason — not the property under attack here
-	// (card d037165f's own tests own that one), just a sanity check that the
+	// (unit tests cover that case), just a sanity check that the
 	// harness above is wired to a real path/kind/field match and the
 	// positive control isn't vacuously passing some other way.
 	t.Run("sanity/unlisted-field-still-refused", func(t *testing.T) {

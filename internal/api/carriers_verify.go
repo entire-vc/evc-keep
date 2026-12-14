@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"slices"
 	"time"
 
 	"github.com/entire-vc/evc-keep/internal/apperr"
@@ -88,7 +89,11 @@ func (c *carrierVerifyRoutes) canRead(ctx context.Context, p identity.Principal,
 	if err != nil {
 		return false, err
 	}
-	return perms[identity.PermReadMetadata] && (p.Scope == "" || p.Scope == scope.String()), nil
+	scoped, err := catalog.ScopeContains(ctx, c.sec.ir, p.OrgID, p.Scope, scope)
+	if err != nil {
+		return false, err
+	}
+	return perms[identity.PermReadMetadata] && scoped, nil
 }
 
 func (c *carrierVerifyRoutes) submit(w http.ResponseWriter, r *http.Request) {
@@ -135,7 +140,7 @@ func (c *carrierVerifyRoutes) submit(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, apperr.ClassNotReady, verifyMessage("unavailable"), rid)
 		return
 	}
-	actor := audit.Actor{Type: actorType(p.Kind), ID: p.ID.String(), Via: audit.ViaAPI}
+	actor := audit.Actor{Type: actorType(p.Kind), ID: p.ID.String(), Via: p.ActorVia()}
 	if p.SponsorUserID != nil {
 		actor.SponsorID = p.SponsorUserID.String()
 	}
@@ -143,7 +148,7 @@ func (c *carrierVerifyRoutes) submit(w http.ResponseWriter, r *http.Request) {
 	if c.writeFailure(w, err, rid) {
 		return
 	}
-	c.write(w, requestID, rep)
+	c.write(w, requestID, rep, p.IntegrationProfile)
 }
 
 func (c *carrierVerifyRoutes) status(w http.ResponseWriter, r *http.Request) {
@@ -165,7 +170,7 @@ func (c *carrierVerifyRoutes) status(w http.ResponseWriter, r *http.Request) {
 	if c.writeFailure(w, err, rid) {
 		return
 	}
-	c.write(w, requestID, rep)
+	c.write(w, requestID, rep, p.IntegrationProfile)
 }
 
 // writeFailure answers a service error and reports whether it did.
@@ -189,7 +194,12 @@ func (c *carrierVerifyRoutes) writeFailure(w http.ResponseWriter, err error, rid
 
 // write maps a durable report onto the closed wire shape. Only match counts
 // as ok; a verification with nothing to check is ok and done.
-func (c *carrierVerifyRoutes) write(w http.ResponseWriter, requestID string, rep deployment.VerifyReport) {
+func (c *carrierVerifyRoutes) write(w http.ResponseWriter, requestID string, rep deployment.VerifyReport, profile identity.IntegrationProfile) {
+	if profile != "" {
+		rep.Items = slices.DeleteFunc(slices.Clone(rep.Items), func(it deployment.VerifyItem) bool {
+			return !profile.AllowsCarrierTarget(string(it.TargetKind))
+		})
+	}
 	out := CarrierVerifyResult{OK: true, RequestID: requestID, Fingerprint: rep.Fingerprint, Version: rep.Version, Carriers: []CarrierVerifyItem{}}
 	for _, it := range rep.Items {
 		class := it.ErrorClass
@@ -246,15 +256,15 @@ func (c *carrierVerifyRoutes) submitOrg(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusServiceUnavailable, apperr.ClassNotReady, verifyMessage("unavailable"), rid)
 		return
 	}
-	actor := audit.Actor{Type: actorType(p.Kind), ID: p.ID.String(), Via: audit.ViaAPI}
+	actor := audit.Actor{Type: actorType(p.Kind), ID: p.ID.String(), Via: p.ActorVia()}
 	if p.SponsorUserID != nil {
 		actor.SponsorID = p.SponsorUserID.String()
 	}
-	rep, err := c.svc.SubmitVerify(r.Context(), deployment.VerifyRequest{OrgID: p.OrgID, Scope: scope, SecretID: id, RequestID: requestID, Actor: actor})
+	rep, err := c.svc.SubmitVerify(r.Context(), deployment.VerifyRequest{OrgID: p.OrgID, Scope: scope, SecretID: id, RequestID: requestID, Actor: actor, Profile: p.IntegrationProfile})
 	if c.writeFailure(w, err, rid) {
 		return
 	}
-	c.write(w, requestID, rep)
+	c.write(w, requestID, rep, p.IntegrationProfile)
 }
 
 // statusOrg serves GET .../carriers/verify/{request_id}. A request id made for
@@ -278,5 +288,5 @@ func (c *carrierVerifyRoutes) statusOrg(w http.ResponseWriter, r *http.Request) 
 	if c.writeFailure(w, err, rid) {
 		return
 	}
-	c.write(w, requestID, rep)
+	c.write(w, requestID, rep, p.IntegrationProfile)
 }

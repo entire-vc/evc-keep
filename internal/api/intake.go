@@ -116,7 +116,12 @@ func (s *inputRoutes) issue(w http.ResponseWriter, r *http.Request) {
 		writeAppError(w, err, reqid.FromContext(r.Context()))
 		return
 	}
-	if !perms[identity.PermRotate] || (p.Scope != "" && p.Scope != ref.Scope.String()) {
+	scoped, err := catalog.ScopeContains(r.Context(), s.sec.ir, p.OrgID, p.Scope, ref.Scope)
+	if err != nil {
+		writeAppError(w, err, reqid.FromContext(r.Context()))
+		return
+	}
+	if !perms[identity.PermRotate] || !scoped {
 		writeAppError(w, catalog.NotFoundByID(ref.ID), reqid.FromContext(r.Context()))
 		return
 	}
@@ -179,7 +184,16 @@ func (s *inputRoutes) status(w http.ResponseWriter, r *http.Request) {
 		inputError(w, r, intake.ErrUnavailable)
 		return
 	}
-	if errors.Is(err, pgx.ErrNoRows) || kind != string(actorType(p.Kind)) || (p.Scope != "" && p.Scope != scope.String()) {
+	if errors.Is(err, pgx.ErrNoRows) || kind != string(actorType(p.Kind)) {
+		inputError(w, r, intake.ErrGone)
+		return
+	}
+	scoped, err := catalog.ScopeContains(r.Context(), s.sec.ir, p.OrgID, p.Scope, scope)
+	if err != nil {
+		inputError(w, r, intake.ErrUnavailable)
+		return
+	}
+	if !scoped {
 		inputError(w, r, intake.ErrGone)
 		return
 	}

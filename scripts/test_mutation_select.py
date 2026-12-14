@@ -47,8 +47,10 @@ class PreparedCases(unittest.TestCase):
         self.assertFalse(rep["all"])
         # everything that imports pkg/secret, directly or through a package
         self.assertTrue({"builtin", "dispatch", "loop", "keep-cli", "public-hygiene", "metadata"} <= sel, sel)
-        # a package that cannot see pkg/secret stays out
-        self.assertIn("tenancy", skip)
+        # a package that cannot see pkg/secret stays out (tenancy no longer
+        # qualifies: its identity root journals through internal/audit,
+        # which reaches pkg/secret through pkg/fingerprint)
+        self.assertIn("lanepoller", skip)
 
     def test_migration(self):
         rep, sel, skip = run(["internal/store/migrations/00016_deployment.sql"])
@@ -114,7 +116,8 @@ class Uncertainty(unittest.TestCase):
     def test_shared_ci_paths_select_everything(self):
         for f in (".gitlab-ci.yml", ".gitlab/ci/x.yml", ".golangci.yml", "go.mod", "go.sum", "scripts/mutation-helpers.sh",
                   "scripts/mutation-select.py", "scripts/mutation-select.map", "scripts/generate-mutation-pipeline.py",
-                  "scripts/mutation-range.py", "internal/zonecheck/plaintext_api.txt"):
+                  "scripts/mutation-range.py", "scripts/mutation-batch-admission.py", "scripts/mutation-job-receipt.py",
+                  "internal/zonecheck/plaintext_api.txt"):
             rep = run([f])[0]
             self.assertTrue(rep["all"] and rep["jobs"]["all"], f)
             self.assertEqual(jobs(rep), set(ms.post_review_jobs(ms.Layout((ROOT / ".gitlab-ci.yml").read_text()).config)), f)
@@ -148,14 +151,20 @@ class Uncertainty(unittest.TestCase):
 
     def test_non_go_paths_select_nothing(self):
         # Paths no mutation suite reads: no family, not ALL.
-        for files in (["Dockerfile"], ["api/openapi.yaml"], ["docs/quickstart.md"], ["LICENSE"], ["CONTRIBUTING.md"],
-                      ["Dockerfile", "api/openapi.yaml", "docs/quickstart.md", "LICENSE", "README.md"]):
+        for files in (["Dockerfile"], ["docs/quickstart.md"], ["LICENSE"], ["CONTRIBUTING.md"],
+                      ["Dockerfile", "docs/quickstart.md", "LICENSE", "README.md"]):
             rep, sel, skip = run(files)
             self.assertFalse(rep["all"], (files, rep.get("reason")))
             self.assertEqual((sel, jobs(rep)), (set(), set()), files)
         # control: with a Go file beside them the families come back
         rep, sel, _ = run(["Dockerfile", "internal/carriers/repo.go"])
         self.assertIn("carriers", sel)
+
+    def test_deployment_contract_selects_bb_decision(self):
+        rep, sel, _ = run(["api/openapi.yaml"])
+        self.assertFalse(rep["all"], rep.get("reason"))
+        self.assertEqual(sel, {"bb-decision"})
+        self.assertEqual(jobs(rep), {"bb-decision-mutations"})
 
     def test_empty_diff_selects_nothing(self):
         rep, sel, skip = run([])
@@ -439,19 +448,21 @@ class ScriptsAndJobs(unittest.TestCase):
         # a script only one job runs, through a wrapper or as a fixture
         for f, job in (("scripts/run-builtin-mutation-job.sh", "builtin-mutations"),
                        ("scripts/testdata/intake-wipe-probe.go.txt", "builtin-mutations"),
-                       ("scripts/check-resolve-callers.sh", "mesh-mutations"),
+                       ("scripts/check-resolve-callers.sh", "resolve-callers-mutations"),
                        ("scripts/check-no-silent-skip.sh", "loghygiene-mutations"),
                        ("scripts/check-intake-page-mutations.sh", "intake-browser-mutations"),
                        ("scripts/check-intake-browser.sh", "intake-browser-mutations"),
                        ("scripts/check-mesh-ui-browser-mutations.sh", "intake-browser-mutations"),
-                       ("scripts/check-mesh-ui-mutations.sh", "mesh-ui-mutations"),
-                       ("scripts/lib/chromium-startup.mjs", "intake-browser-mutations")):
+                       ("scripts/check-console-login-browser-mutations.sh", "console-login-browser-mutations"),
+                       ("scripts/check-mesh-ui-mutations.sh", "mesh-ui-mutations")):
             rep = run([f])[0]
             self.assertEqual(jobs(rep), {job}, f)
 
     def test_shared_helpers_select_everything(self):
+        # chromium-startup.mjs: both browser mutation jobs (intake and console
+        # sign-in) load it, so a change to it is a shared script.
         for f in ("scripts/mutation-helpers.sh", "scripts/lib/gocache.sh", "scripts/temp-workspace.sh",
-                  "scripts/lib/baseline-diag.sh"):
+                  "scripts/lib/baseline-diag.sh", "scripts/lib/chromium-startup.mjs"):
             rep = run([f])[0]
             self.assertTrue(rep["all"] and rep["jobs"]["all"], f)
             self.assertEqual(jobs(rep), POST_REVIEW, f)
@@ -492,16 +503,16 @@ class ScriptsAndJobs(unittest.TestCase):
     def test_plugin_paths_select_their_suites(self):
         rep, sel, _ = run(["plugins/mesh/gate.go", "plugins/mesh/go.mod"])
         self.assertFalse(rep["all"], rep.get("reason"))
-        self.assertEqual(sel, {"meshgate", "mesh-plugin", "mesh-rotation-e2e"})
-        self.assertEqual(jobs(rep), {"meshgate-mutations", "mesh-plugin-mutations", "mesh-rotation-e2e-mutations"})
+        self.assertEqual(sel, {"meshgate", "mesh-plugin", "mesh-rotation-e2e", "bb-decision"})
+        self.assertEqual(jobs(rep), {"meshgate-mutations", "mesh-plugin-mutations", "mesh-rotation-e2e-mutations", "bb-decision-mutations"})
 
     def test_lane_poller_paths_select_its_suite(self):
         for f in ("plugins/mesh/lanepoller/poller.go", "plugins/mesh/cmd/keep-lane-poller/main.go"):
             rep, sel, _ = run([f])
             self.assertFalse(rep["all"], rep.get("reason"))
-            self.assertEqual(sel, {"lanepoller", "meshgate", "mesh-plugin", "mesh-rotation-e2e"}, f)
+            self.assertEqual(sel, {"lanepoller", "meshgate", "mesh-plugin", "mesh-rotation-e2e", "bb-decision"}, f)
             self.assertEqual(jobs(rep), {"lanepoller-mutations", "meshgate-mutations",
-                                         "mesh-plugin-mutations", "mesh-rotation-e2e-mutations"}, f)
+                                         "mesh-plugin-mutations", "mesh-rotation-e2e-mutations", "bb-decision-mutations"}, f)
 
 
 class CIDefinitions(unittest.TestCase):
@@ -853,11 +864,12 @@ class MutationRange(unittest.TestCase):
         try:
             env = {"CI_API_V4_URL": f"http://127.0.0.1:{server.server_port}/api/v4", "CI_PROJECT_ID": "42",
                    "CI_COMMIT_REF_NAME": "feat/x", "CI_JOB_TOKEN": "job-token-for-test"}
-            with patch.dict(mr.os.environ, env, clear=True), patch("sys.stdout"):
+            with patch.dict(mr.os.environ, env, clear=True), patch("sys.stdout") as output:
                 self.assertEqual(mr.fetch_green(), head + "\n")
                 # Another branch has no green commit: the 404 is no answer.
                 with patch.dict(mr.os.environ, {"CI_COMMIT_REF_NAME": "main"}):
                     self.assertIsNone(mr.fetch_green())
+                    self.assertTrue(any("HTTP 404" in str(call) for call in output.write.call_args_list))
         finally:
             server.shutdown()
             server.server_close()
@@ -967,7 +979,8 @@ class Receipts(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             child = yaml.safe_load(gen.render(self.config, ["sealer-mutations"], digests={"sealer-mutations": a}))
             job, orig = child["sealer-mutations"], ms.post_review_jobs(self.config)["sealer-mutations"]
-            self.assertEqual(job["before_script"], [gen.receipt_check("sealer-mutations", a)] + gen.as_list(orig.get("before_script")))
+            self.assertEqual(job["before_script"][:-1], [gen.receipt_check("sealer-mutations", a)] + gen.as_list(orig.get("before_script")))
+            self.assertIn("mutation-job-receipt.py consume", job["before_script"][-1])
             self.assertEqual(job["script"], gen.as_list(orig["script"]) + [gen.receipt_write("sealer-mutations", a)])
             # the module cache of the template is kept, the receipt cache is keyed by the hash
             self.assertEqual(job["cache"][:-1], gen.as_list(orig.get("cache")))

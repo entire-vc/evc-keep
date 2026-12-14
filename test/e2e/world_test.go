@@ -284,7 +284,8 @@ func newWorld(t *testing.T, hostPolicy func(dir string) map[string]any) *world {
 	server := exec.CommandContext(procCtx, serverBin) //nolint:gosec // G204: this test's own build output
 	server.Env = append(os.Environ(),
 		"KEEP_ROOT_KEY_FILE="+rootFile, "KEEP_DATABASE_URL="+roleDSN,
-		"KEEP_HTTP_ADDR="+w.httpAddr, "KEEP_RUNNER_ADDR="+runnerAddr, "KEEP_PUBLIC_URL="+w.publicURL,
+		"KEEP_HTTP_ADDR="+w.httpAddr, "KEEP_BEHIND_TLS_PROXY=1",
+		"KEEP_RUNNER_ADDR="+runnerAddr, "KEEP_PUBLIC_URL="+w.publicURL,
 		"KEEP_SERVER_TLS_CERT_FILE="+certPath, "KEEP_SERVER_TLS_KEY_FILE="+keyPath)
 	server.Stdout, server.Stderr = w.serverOut, w.serverOut
 	if err := server.Start(); err != nil {

@@ -47,7 +47,7 @@ const jobDomain = "keep/job/v1\x00"
 //     green with no change to their expected literals.
 //     TestDecodeJobAcceptsPreConsumerWireFormat and TestConsumerRoundTrip
 //     do the same for tagTargetConsumer specifically, pinning it as the
-//     last tag encodeJob ever emits.
+//     last tag for the target metadata.
 //     scripts/check-runnerproto-mutations.sh proves a mid-list insertion
 //     turns them red.
 const (
@@ -75,6 +75,8 @@ const (
 	tagNotAfter
 	tagNonce
 	tagTargetConsumer
+	tagExecReplacementVersion
+	tagExecReplacementFingerprint
 	tagEnd
 )
 
@@ -159,9 +161,13 @@ func encodeJob(j Job) []byte {
 	e.field(tagNonce, j.Nonce)
 	// Consumer is a Target field logically, but its tag was added after
 	// Nonce (see the tag block's doc comment) and canonical order is by
-	// tag number, not by field grouping — it is always emitted last, and
-	// is empty (so opt skips it) for an Exec job, whose Target is zero.
+	// tag number, not by field grouping — it follows Nonce. It is empty
+	// (so opt skips it) for an Exec job, whose Target is zero.
 	e.opt(tagTargetConsumer, j.Target.Consumer)
+	if j.Exec.HasVersionPair() {
+		e.str(tagExecReplacementVersion, j.Exec.ReplacementVersion)
+		e.str(tagExecReplacementFingerprint, j.Exec.ReplacementFingerprint)
+	}
 	return e.b.Bytes()
 }
 
@@ -260,7 +266,7 @@ func DecodeJob(b []byte) (Job, error) {
 			case tagNotAfter:
 				j.NotAfter = time.Unix(sn, 0).UTC()
 			}
-		case tagExecTemplateID, tagExecDigest, tagExecParams:
+		case tagExecTemplateID, tagExecDigest, tagExecParams, tagExecReplacementVersion, tagExecReplacementFingerprint:
 			if !isExec {
 				isExec, j.Exec = true, &Exec{}
 			}
@@ -269,6 +275,10 @@ func DecodeJob(b []byte) (Job, error) {
 				j.Exec.TemplateID = s
 			case tagExecDigest:
 				j.Exec.Digest = s
+			case tagExecReplacementVersion:
+				j.Exec.ReplacementVersion = s
+			case tagExecReplacementFingerprint:
+				j.Exec.ReplacementFingerprint = s
 			default:
 				p, err := decodeParams(v)
 				if err != nil {

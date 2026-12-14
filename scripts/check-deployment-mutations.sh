@@ -26,8 +26,6 @@ target = work / 'tree/internal/deployment/repo.go'
 mutations = [
     ('approval', 'decision == Allow', 'decision != Allow', 'TestSubmitApprovalAndIdempotency'),
     ('idempotency', 'if !equalHash(stored, hash) {', 'if false {', 'TestSubmitApprovalAndIdempotency'),
-    ('target-binding', 'in.RunnerID.String(), string(targetJSON))', 'in.RunnerID.String())', 'TestSubmitProductionApprovalBindingAndSharedHost'),
-    ('secret-binding', 'bindHash("keep/deploy/target/v1", in.OrgID.String(), in.SecretID.String(),', 'bindHash("keep/deploy/target/v1", in.OrgID.String(),', 'TestSubmitProductionApprovalBindingAndSharedHost'),
     ('registry-required', 'if err != nil {\n\t\t\treturn Host{}, err\n\t\t}', 'if err != nil {\n\t\t\treturn Host{AttributesKnown: true}, nil\n\t\t}', 'TestSubmitUsesEnrolledRegistryTrust'),
     ('registry-prod-attrs', 'AttributesKnown: d.AttrsKnown, UIDShared: d.UIDShared', 'AttributesKnown: true, UIDShared: false', 'TestSubmitUsesEnrolledRegistryTrust'),
     ('rate-limit', 'return used >= limit, nil', 'return used > limit, nil', 'TestSubmitAtomicRateLimitAndTenantIsolation'),
@@ -69,6 +67,15 @@ def check_mutation(name, before, after, test, original, mutated, test_package='i
         mutated.write_text(original)
 for name, before, after, test in mutations:
     check_mutation(name, before, after, test, source, target)
+# The place key a production approval binds: the runner, the secret and the
+# whole target (threat model §4.12).
+place_source = (root / 'internal/deployment/place.go').read_text()
+place_target = work / 'tree/internal/deployment/place.go'
+for name, before, after, test in [
+    ('target-binding', 'runner.String(), string(targetJSON))', 'runner.String())', 'TestSubmitProductionApprovalBindingAndSharedHost'),
+    ('secret-binding', 'bindHash("keep/deploy/target/v1", org.String(), secret.String(),', 'bindHash("keep/deploy/target/v1", org.String(),', 'TestSubmitProductionApprovalBindingAndSharedHost'),
+]:
+    check_mutation(name, before, after, test, place_source, place_target)
 # The registry one discover compares with is bounded, so the answer stays
 # within what the CLI reads whole: each guard, and the count it depends on,
 # must fail TestDiscoverBoundsTheRegistryItCompares or the oversized-carrier test.

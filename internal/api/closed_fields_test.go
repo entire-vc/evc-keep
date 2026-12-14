@@ -115,10 +115,16 @@ var (
 // adoption contract with tenant/version identity and registration proof.
 var carrierRowFields = fieldSet("id", "org_id", "secret_id", "version", "provenance", "attestation_job_id", "host", "runner_id", "target", "consumer", "healthcheck", "status", "last_verified_at", "fingerprint_match")
 
+// carrierRetireFields is the whole answer of a carrier retire.
+var carrierRetireFields = fieldSet("ok", "request_id", "carrier_id", "status")
+
 // rotateCarrierFields is one carrier's row of a rotation status.
 var rotateCarrierFields = fieldSet("carrier_id", "phase", "state")
 
 var closedFieldsRegistry = []closedFieldsEntry{
+	{name: "RunnerMetadata", typ: reflect.TypeOf(runnerMetadata{}), allowed: fieldSet("id", "name", "host", "labels", "status", "last_seen_at"), nested: map[string]map[string]bool{"labels": fieldSet("environment", "platform")}},
+	{name: "RunnerMetadataLabels", typ: reflect.TypeOf(runnerMetadataLabels{}), allowed: fieldSet("environment", "platform")},
+	{name: "RunnerList", typ: reflect.TypeOf(runnerMetadataList{}), allowed: fieldSet("items"), nested: map[string]map[string]bool{"items": fieldSet("id", "name", "host", "labels", "status", "last_seen_at")}},
 	{name: "Carrier", typ: reflect.TypeOf(Carrier{}), allowed: carrierRowFields, nested: map[string]map[string]bool{"target": carrierTargetFields}},
 	{
 		name:    verifyResultSchema,
@@ -140,6 +146,9 @@ var closedFieldsRegistry = []closedFieldsEntry{
 	},
 	{name: "CarrierDiscoverFound", typ: reflect.TypeOf(CarrierDiscoverFound{}), allowed: discoverFindingFields},
 	{name: "CarrierTarget", typ: reflect.TypeOf(CarrierTarget{}), allowed: carrierTargetFields},
+	// A retire answers references and a closed state only (carrier retire
+	// decision): no value, no fingerprint, no host or path of the carrier.
+	{name: "CarrierRetireResult", typ: reflect.TypeOf(CarrierRetireResult{}), allowed: carrierRetireFields},
 	{
 		name:    "DeployResult",
 		typ:     reflect.TypeOf(DeployResult{}),
@@ -154,6 +163,8 @@ var closedFieldsRegistry = []closedFieldsEntry{
 	},
 	{name: "RotateApproval", typ: reflect.TypeOf(RotateApproval{}), allowed: deployApprovalFields},
 	{name: "RotateCarrier", typ: reflect.TypeOf(RotateCarrier{}), allowed: rotateCarrierFields},
+	{name: "RotationMetadata", typ: reflect.TypeOf(RotationMetadata{}), allowed: fieldSet("ok", "request_id", "fingerprint", "version", "error_class", "carriers", "approval"), nested: map[string]map[string]bool{"carriers": rotateCarrierFields, "approval": deployApprovalFields}},
+	{name: "RotationList", typ: reflect.TypeOf(RotationList{}), allowed: fieldSet("items")},
 	{name: "DeployHealth", typ: reflect.TypeOf(DeployHealth{}), allowed: deployHealthFields},
 	{name: "DeployApproval", typ: reflect.TypeOf(DeployApproval{}), allowed: deployApprovalFields},
 	{name: "intake.Issued", typ: reflect.TypeOf(intake.Issued{}), allowed: fieldSet("url", "expires_at", "request_id")},
@@ -161,7 +172,7 @@ var closedFieldsRegistry = []closedFieldsEntry{
 	{
 		name:    "Secret",
 		typ:     reflect.TypeOf(Secret{}),
-		allowed: fieldSet("id", "name", "scope", "class", "type", "description", "store", "provider_ref", "current_version", "created_at", "updated_at", "expires_at", "owner"),
+		allowed: fieldSet("id", "name", "scope", "class", "type", "description", "store", "provider_ref", "current_version", "created_at", "updated_at", "expires_at", "rotate_every", "rotation_due_at", "owner"),
 		nested:  map[string]map[string]bool{"store": storeRefFields},
 	},
 	{name: "StoreRef", typ: reflect.TypeOf(StoreRef{}), allowed: storeRefFields},
@@ -297,9 +308,9 @@ func isCarrierRow(set map[string]bool) bool {
 
 // exceptionViolations returns one message per place that takes a §4.3.2
 // exception outside its schema. Both a registry entry's own set and every
-// nested set are checked: a "carriers" field anywhere but the verify result,
+// nested set are checked: a "carriers" field outside the verify or rotation results,
 // and "error_class" in a Carrier-shaped row anywhere but the verify result's
-// carriers[] element. The two schema names are tied to their Go types, so
+// carriers[] element. Schema names are tied to their Go types, so
 // reusing a name for another type fails. Error and result objects carry
 // error_class by §4.3 itself and are not Carrier rows.
 func exceptionViolations(reg []closedFieldsEntry) []string {
@@ -308,13 +319,14 @@ func exceptionViolations(reg []closedFieldsEntry) []string {
 		verifyResultSchema: reflect.TypeOf(CarrierVerifyResult{}),
 		verifyRowSchema:    reflect.TypeOf(CarrierVerifyItem{}),
 		rotateResultSchema: reflect.TypeOf(RotateResult{}),
+		"RotationMetadata": reflect.TypeOf(RotationMetadata{}),
 	}
 	for _, e := range reg {
 		if want, ok := pinned[e.name]; ok && e.typ != want {
 			out = append(out, e.name+": the name is bound to its own Go type")
 		}
-		if e.allowed["carriers"] && e.name != verifyResultSchema && e.name != rotateResultSchema {
-			out = append(out, e.name+": \"carriers\" is allowed only in "+verifyResultSchema+" and "+rotateResultSchema)
+		if e.allowed["carriers"] && e.name != verifyResultSchema && e.name != rotateResultSchema && e.name != "RotationMetadata" {
+			out = append(out, e.name+": \"carriers\" is allowed only in "+verifyResultSchema+", "+rotateResultSchema+" and RotationMetadata")
 		}
 		if isCarrierRow(e.allowed) && e.allowed["error_class"] && e.name != verifyRowSchema {
 			out = append(out, e.name+": \"error_class\" in a Carrier row is allowed only in "+verifyRowSchema)
@@ -365,8 +377,9 @@ func TestVerifyResultExceptions_RedRun(t *testing.T) {
 		"carriers elsewhere":     {name: "DeployResult", allowed: fieldSet("ok", "carriers")},
 		"carriers renamed in verify result": {name: verifyResultSchema, typ: reflect.TypeOf(CarrierVerifyResult{}), allowed: fieldSet("ok", "targets"),
 			nested: map[string]map[string]bool{"targets": row}},
-		"carriers in a reused rotate name": {name: rotateResultSchema, typ: reflect.TypeOf(struct{}{}), allowed: fieldSet("ok", "carriers")},
-		"row schema name reused":           {name: verifyRowSchema, typ: reflect.TypeOf(struct{}{}), allowed: row},
+		"carriers in a reused rotate name":   {name: rotateResultSchema, typ: reflect.TypeOf(struct{}{}), allowed: fieldSet("ok", "carriers")},
+		"carriers in a reused metadata name": {name: "RotationMetadata", typ: reflect.TypeOf(struct{}{}), allowed: fieldSet("ok", "carriers")},
+		"row schema name reused":             {name: verifyRowSchema, typ: reflect.TypeOf(struct{}{}), allowed: row},
 	}
 	for name, e := range bad {
 		if len(exceptionViolations([]closedFieldsEntry{e})) == 0 {
@@ -411,5 +424,65 @@ func TestResponseFieldsAreClosed_NestedSliceRedRun(t *testing.T) {
 		nested: map[string]map[string]bool{"items": fieldSet("id")}}
 	if len(closedFieldsViolations(e)) == 0 {
 		t.Fatal("a \"value\" field inside a slice-nested object passed the closed-field walk")
+	}
+}
+
+// Console views are the only data the HTML templates see, so they are the
+// console's response shape. Each view's exported fields are a closed list
+// of names, ids, closed enums and flags. Two fields are bound exceptions
+// (R3, R4): the otpauth URI and its QR only on enrollView, the page that
+// begins enrollment, and the recovery codes only on codesView, the page that
+// issues them. No other view may carry either.
+var (
+	consoleSeedFields  = fieldSet("URI", "QR")
+	consoleCodesFields = fieldSet("Codes")
+	consoleViews       = []closedFieldsEntry{
+		{name: "secondStepView", typ: reflect.TypeOf(secondStepView{}), allowed: fieldSet("CSRF", "HasTOTP", "CanEnroll", "Error")},
+		{name: "twoFAView", typ: reflect.TypeOf(twoFAView{}), allowed: fieldSet("CSRF", "Enrolled", "AAL2", "Required", "CanEnroll", "CanRegenerate")},
+		{name: "enrollView", typ: reflect.TypeOf(enrollView{}), allowed: fieldSet("CSRF", "URI", "QR")},
+		{name: "codesView", typ: reflect.TypeOf(codesView{}), allowed: fieldSet("CSRF", "Codes", "Reason")},
+	}
+	consoleExceptionOwner = map[string]string{"URI": "enrollView", "QR": "enrollView", "Codes": "codesView"}
+)
+
+func consoleViewViolations(views []closedFieldsEntry) []string {
+	var out []string
+	for _, e := range views {
+		out = append(out, closedFieldsViolations(e)...)
+		for name := range e.allowed {
+			if owner, ok := consoleExceptionOwner[name]; ok && owner != e.name {
+				out = append(out, e.name+": "+name+" is bound to "+owner)
+			}
+		}
+	}
+	return out
+}
+
+func TestConsoleViewFieldsAreClosed(t *testing.T) {
+	if len(consoleSeedFields)+len(consoleCodesFields) != len(consoleExceptionOwner) {
+		t.Fatal("exception lists and owners disagree")
+	}
+	for _, msg := range consoleViewViolations(consoleViews) {
+		t.Error(msg)
+	}
+}
+
+func TestConsoleViewFieldsAreClosed_RedRun(t *testing.T) {
+	type leakyStatus struct {
+		CSRF string
+		URI  string
+	}
+	type debugView struct {
+		CSRF string
+		Seed string
+	}
+	bad := consoleViewViolations([]closedFieldsEntry{
+		// The seed on the status page, even when the list admits it there.
+		{name: "twoFAView", typ: reflect.TypeOf(leakyStatus{}), allowed: fieldSet("CSRF", "URI")},
+		// A field outside the list.
+		{name: "codesView", typ: reflect.TypeOf(debugView{}), allowed: fieldSet("CSRF")},
+	})
+	if len(bad) != 2 || !strings.Contains(bad[0], "URI is bound to enrollView") || !strings.Contains(bad[1], "field Seed") {
+		t.Fatalf("guard must flag the misplaced exception and the extra field, got %v", bad)
 	}
 }

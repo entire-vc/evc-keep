@@ -1,7 +1,9 @@
 package api
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -66,6 +68,7 @@ type ApprovalNotifier interface {
 type deploymentRoutes struct {
 	sec       *secretRoutes
 	svc       DeploymentService
+	exec      ExecService
 	aud       audit.Journaler
 	publicURL string
 	notifier  ApprovalNotifier
@@ -98,6 +101,28 @@ type deployTargetBody struct {
 	Mode     string `json:"mode"`
 	UID      *int64 `json:"uid"`
 	GID      *int64 `json:"gid"`
+
+	inputFields map[string]struct{}
+}
+
+func (b *deployTargetBody) UnmarshalJSON(data []byte) error {
+	type targetJSON deployTargetBody
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode((*targetJSON)(b)); err != nil {
+		return err
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return err
+	}
+	if b.inputFields == nil {
+		b.inputFields = make(map[string]struct{}, len(fields))
+	}
+	for field := range fields {
+		b.inputFields[field] = struct{}{}
+	}
+	return nil
 }
 
 type deployBody struct {
@@ -107,6 +132,7 @@ type deployBody struct {
 	Workspace string           `json:"workspace_id"`
 	Project   string           `json:"project_id"`
 	Target    deployTargetBody `json:"target"`
+	Context   deployContext    `json:"context"`
 }
 
 func deployHeaders(w http.ResponseWriter) { w.Header().Set("Cache-Control", "no-store") }
@@ -134,7 +160,7 @@ func deployMessage(reason, name, kind string) string {
 }
 
 func (d *deploymentRoutes) deployActor(p identity.Principal) audit.Actor {
-	actor := audit.Actor{Type: actorType(p.Kind), ID: p.ID.String(), Via: audit.ViaAPI}
+	actor := audit.Actor{Type: actorType(p.Kind), ID: p.ID.String(), Via: p.ActorVia()}
 	if p.SponsorUserID != nil {
 		actor.SponsorID = p.SponsorUserID.String()
 	}
@@ -147,7 +173,11 @@ func (d *deploymentRoutes) canDeploy(ctx context.Context, p identity.Principal, 
 	if err != nil {
 		return false, err
 	}
-	return perms[identity.PermDeploy] && (p.Scope == "" || p.Scope == scope.String()), nil
+	scoped, err := catalog.ScopeContains(ctx, d.sec.ir, p.OrgID, p.Scope, scope)
+	if err != nil {
+		return false, err
+	}
+	return perms[identity.PermDeploy] && scoped, nil
 }
 
 func (d *deploymentRoutes) submit(w http.ResponseWriter, r *http.Request) {
@@ -168,6 +198,14 @@ func (d *deploymentRoutes) submit(w http.ResponseWriter, r *http.Request) {
 		requestID = rid
 	}
 	p, _ := identity.FromContext(r.Context())
+	if !integrationTargetAllowed(p, body.Target.Kind) {
+		writeError(w, http.StatusForbidden, apperr.ClassPermissionDenied, "permission denied", rid)
+		return
+	}
+	if p.IntegrationProfile == identity.ProfileBBPlugin && !bbDeploymentFieldsAllowed(body.Target.Kind, body.Target.inputFields) {
+		writeError(w, http.StatusBadRequest, apperr.ClassInvalidArgument, "invalid deployment request", rid)
+		return
+	}
 	tc := contextFromRequest(r, p)
 	for _, item := range []struct {
 		raw string
@@ -232,7 +270,7 @@ func (d *deploymentRoutes) submit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	out, err := d.svc.Submit(r.Context(), deployment.Request{OrgID: p.OrgID, Scope: ref.Scope, SecretID: ref.ID, VersionID: version.ID,
-		RunnerID: runner, RequestID: requestID, Target: target, Actor: actor})
+		RunnerID: runner, RequestID: requestID, Target: target, Actor: actor, SessionRef: body.Context.SessionRef})
 	switch {
 	case errors.Is(err, deployment.ErrInvalidArgument):
 		d.reject(w, r, ref.Name, ref.ID.String(), version.ProviderVersion, ref.Scope.String(), runner, body.Target.Kind, p.OrgID, requestID, actor)
@@ -241,6 +279,9 @@ func (d *deploymentRoutes) submit(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, apperr.ClassAlreadyExists, deployMessage("request id already used", ref.Name, body.Target.Kind), rid)
 		return
 	case errors.Is(err, deployment.ErrNotFound):
+		if errors.Is(err, deployment.ErrRunnerUnavailable) {
+			w.Header().Set(apperr.DeployReadinessHeader, apperr.DeployRunnerUnavailable)
+		}
 		writeError(w, http.StatusNotFound, apperr.ClassNotFound, deployMessage("runner or secret unavailable", ref.Name, body.Target.Kind), rid)
 		return
 	case err != nil:
@@ -252,6 +293,9 @@ func (d *deploymentRoutes) submit(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeError(w, http.StatusServiceUnavailable, apperr.ClassNotReady, "deployment service unavailable", rid)
 		return
+	}
+	if out.PolicyRuleMissing && rep.Status == deployment.NeedsApproval && rep.ApprovalStatus == "requested" {
+		w.Header().Set(apperr.DeployReadinessHeader, apperr.DeployPolicyRuleMissing)
 	}
 	d.write(w, rid, requestID, ref.Name, body.Target.Kind, rep)
 }
@@ -328,6 +372,7 @@ func (d *deploymentRoutes) status(w http.ResponseWriter, r *http.Request) {
 func (d *deploymentRoutes) write(w http.ResponseWriter, rid, requestID, name, kind string, rep deployment.Report) {
 	switch rep.Status {
 	case deployment.Denied:
+		w.Header().Set(apperr.DeployReadinessHeader, apperr.DeployPolicyDenied)
 		writeError(w, http.StatusForbidden, apperr.ClassPermissionDenied, deployMessage("denied by policy", name, kind), rid)
 	case deployment.RateLimited:
 		writeError(w, http.StatusTooManyRequests, apperr.ClassRateLimited, deployMessage("rate limit reached", name, kind), rid)

@@ -78,7 +78,7 @@ func (c *carrierAdoptRoutes) submit(w http.ResponseWriter, r *http.Request) {
 	// The existing notifier carries a generic approval link; the approval
 	// itself renders the distinct, bound read-only operation.
 	if out.ApprovalID != uuid.Nil && out.Created {
-		meta, merr := c.sec.cat.Meta(r.Context(), p.OrgID, id, reachableScopes(contextFromRequest(r, p)))
+		meta, merr := c.sec.cat.MetaInOrg(r.Context(), p.OrgID, id)
 		if merr == nil {
 			c.dr.notifyApproval(out, tenancy.SecretRef{ID: id, Scope: scope, Name: meta.Name, Class: meta.Class}, actor, body.Target.Kind)
 		}

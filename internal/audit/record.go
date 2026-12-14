@@ -47,6 +47,7 @@ const (
 	ViaMCP        ActorVia = "mcp"
 	ViaMeshPlugin ActorVia = "mesh-plugin"
 	ViaConsole    ActorVia = "console"
+	ViaBBPlugin   ActorVia = "bb-plugin"
 )
 
 // PolicyDecision is the closed set of outcomes a policy check can reach
@@ -135,6 +136,12 @@ const ActionCarrierVerify Action = "carrier.verify"
 // classes only: never a path, a variable name or a value.
 const ActionCarrierDiscover Action = "carrier.discover"
 
+// ActionCarrierRetire records a human admin taking a carrier out of
+// management: its secret and place (host, kind, path), never a value or a
+// fingerprint. A prod secret's retire is first journaled pending, behind an
+// approval, and again when the approver's decision retires it.
+const ActionCarrierRetire Action = "carrier.retire"
+
 // Adoption has its own provenance and audit family: it attests a read and
 // never claims that a deployment wrote the carrier.
 const (
@@ -176,11 +183,16 @@ const (
 	// ActionTokenIssue and ActionTokenRevoke cover internal/api's token
 	// issuance/revocation routes — minting or revoking a credential is
 	// exactly the kind of security-relevant action R-AUD-1 exists to record.
-	ActionIntakeIssued    Action = "intake.link_issued"
-	ActionIntakeCompleted Action = "intake.completed"
-	ActionIntakeExpired   Action = "intake.expired"
-	ActionTokenIssue      Action = "identity.token_issue"
-	ActionTokenRevoke     Action = "identity.token_revoke"
+	ActionIntakeIssued                 Action = "intake.link_issued"
+	ActionIntakeCompleted              Action = "intake.completed"
+	ActionIntakeExpired                Action = "intake.expired"
+	ActionTokenIssue                   Action = "identity.token_issue"
+	ActionTokenRevoke                  Action = "identity.token_revoke"
+	ActionIntegrationMappingConfirmed  Action = "integration.mapping.confirmed"
+	ActionIntegrationConnectionRevoked Action = "integration.connection.revoked"
+	ActionAgentProvision               Action = "agent.provision"
+	ActionAgentGrant                   Action = "agent.grant"
+	ActionAgentRevoke                  Action = "agent.revoke"
 	// ActionMeshInstall is the admin connecting a Mesh workspace to Keep
 	// (POST /mesh/install).
 	ActionMeshInstall Action = "mesh.install"
@@ -225,11 +237,40 @@ const (
 	// organization's deployment policy replaced by the operator on the host.
 	// The reason carries revisions, limits and rule keys, never a value.
 	ActionDeployPolicySet Action = "deploy.policy_set"
+	// ActionSessionAALRaised is a console session raised to assurance level
+	// 2 by a second factor; the reason names the method (totp or recovery).
+	ActionSessionAALRaised Action = "identity.session_aal_raised"
+	// ActionRecoveryCodesIssued is a user's set of recovery codes replaced by
+	// a new one; the reason carries the count, never a code.
+	ActionRecoveryCodesIssued Action = "identity.recovery_codes_issued"
+	// ActionRecoveryCodeUsed is an attempt to redeem a recovery code: ok when
+	// an unused code matched, failed otherwise. Never the code.
+	ActionRecoveryCodeUsed Action = "identity.recovery_code_used"
+	// ActionConsoleRequire2FAChanged is the host command changing whether the
+	// console requires a second factor in the organization.
+	ActionConsoleRequire2FAChanged Action = "org.console_require_2fa.changed"
+	// ActionTOTPEnrolled is a person confirming a console TOTP factor (a
+	// first one or a replacement). Never the seed or a code.
+	ActionTOTPEnrolled Action = "identity.totp_enrolled"
+	// ActionTOTPReset is the host administrator erasing a person's console
+	// second factor: TOTP, recovery codes, and an enrollment window opened.
+	ActionTOTPReset Action = "identity.totp_reset"
+	// ActionConsoleOIDCChanged records a change to the console login policy.
+	ActionConsoleOIDCChanged Action = "org.console_oidc.changed"
+	// ActionOrgMembershipChanged records a change to an organization role,
+	// account status, or external subject binding. The reference itself is omitted.
+	ActionOrgMembershipChanged Action = "org.membership.changed"
+	// ActionSecretMaterialIssued records single-use material or verify-key
+	// issuance from a claimed deployment job before the issuer seals it.
+	ActionSecretMaterialIssued Action = "secret.material_issued"
+
+	ActionRotationIncidentAcknowledged Action = "rotation.incident_acknowledged"
+	ActionRotationIncidentClosed       Action = "rotation.incident_closed"
 )
 
 // registeredActions lists every constant above; Known reads it.
 var registeredActions = []Action{
-	ActionDeployResult, ActionCarrierVerify, ActionCarrierDiscover, ActionSecretRotate,
+	ActionDeployResult, ActionCarrierVerify, ActionCarrierDiscover, ActionCarrierRetire, ActionSecretRotate,
 	ActionCarrierAdoptRequested, ActionCarrierAdoptPolicyDecision, ActionCarrierAdoptResult,
 	ActionApprovalRequested, ActionApprovalDecided,
 	ActionIntakeIssued, ActionIntakeCompleted, ActionIntakeExpired,
@@ -251,6 +292,11 @@ var registeredActions = []Action{
 	ActionKEKPurge,
 	ActionTokenIssue,
 	ActionTokenRevoke,
+	ActionIntegrationMappingConfirmed,
+	ActionIntegrationConnectionRevoked,
+	ActionAgentProvision,
+	ActionAgentGrant,
+	ActionAgentRevoke,
 	ActionMeshInstall,
 	ActionMeshInstallPending,
 	ActionMeshSecretPut,
@@ -263,6 +309,17 @@ var registeredActions = []Action{
 	ActionOrgBootstrap,
 	ActionStoreBindDefault,
 	ActionDeployPolicySet,
+	ActionSessionAALRaised,
+	ActionRecoveryCodesIssued,
+	ActionRecoveryCodeUsed,
+	ActionConsoleRequire2FAChanged,
+	ActionTOTPEnrolled,
+	ActionTOTPReset,
+	ActionConsoleOIDCChanged,
+	ActionOrgMembershipChanged,
+	ActionSecretMaterialIssued,
+	ActionRotationIncidentAcknowledged,
+	ActionRotationIncidentClosed,
 }
 
 // Known reports whether a is in the registry.
@@ -406,7 +463,7 @@ func (r Record) validate() error {
 		return invalidField("actor.type")
 	}
 	switch r.Actor.Via {
-	case ViaAPI, ViaCLI, ViaMCP, ViaMeshPlugin, ViaConsole, "":
+	case ViaAPI, ViaCLI, ViaMCP, ViaMeshPlugin, ViaConsole, ViaBBPlugin, "":
 	default:
 		return invalidField("actor.via")
 	}

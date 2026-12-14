@@ -58,3 +58,50 @@ func TestDeployRequestMarksOnlyTheRollbackLayout(t *testing.T) {
 		t.Fatal("a rollback layout was not marked")
 	}
 }
+
+// Forward-only retries after attempt 1 fails must issue a distinct deployment
+// request ID so the idempotent deployments store does not replay attempt 1's failure.
+func TestForwardOnlyDeployRetriesIssueDistinctRequestIDs(t *testing.T) {
+	run := uuid.New()
+	req1 := deployRequestID(rotation.WithDeployAttempt(context.Background(), 1), run, carrierID)
+	reqUnset := deployRequestID(context.Background(), run, carrierID)
+	if req1 != reqUnset {
+		t.Fatalf("attempt 1 (%s) must match unset attempt (%s) for in-flight compatibility", req1, reqUnset)
+	}
+	req2 := deployRequestID(rotation.WithDeployAttempt(context.Background(), 2), run, carrierID)
+	req3 := deployRequestID(rotation.WithDeployAttempt(context.Background(), 3), run, carrierID)
+	reqRB := deployRequestID(rotation.WithRollback(rotation.WithDeployAttempt(context.Background(), 2)), run, carrierID)
+
+	if req2 == req1 || req3 == req1 || req3 == req2 {
+		t.Fatalf("retry request IDs collided: try1=%s try2=%s try3=%s", req1, req2, req3)
+	}
+	if reqRB == req1 || reqRB == req2 || reqRB == req3 {
+		t.Fatalf("rollback request ID collided with forward deploy ID: rb=%s", reqRB)
+	}
+	if again := deployRequestID(rotation.WithDeployAttempt(context.Background(), 2), run, carrierID); again != req2 {
+		t.Fatalf("attempt 2 request ID is not deterministic: %s != %s", again, req2)
+	}
+
+	// Simulate an idempotent request store: attempt 1 fails and locks its reqID,
+	// attempt 2 arrives with a fresh reqID and succeeds.
+	seen := map[string]bool{}
+	submit := func(attempt int) error {
+		ctx := rotation.WithDeployAttempt(context.Background(), attempt)
+		id := deployRequestID(ctx, run, carrierID)
+		if failed, ok := seen[id]; ok && failed {
+			return ErrRefused
+		}
+		if attempt == 1 {
+			seen[id] = true
+			return ErrRefused
+		}
+		seen[id] = false
+		return nil
+	}
+	if err := submit(1); err == nil {
+		t.Fatal("attempt 1 should fail")
+	}
+	if err := submit(2); err != nil {
+		t.Fatalf("attempt 2 failed unexpectedly: %v", err)
+	}
+}

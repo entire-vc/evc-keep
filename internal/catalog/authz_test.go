@@ -283,8 +283,8 @@ func TestResolveAuthorized_PersonalScopeIsAlwaysOwn(t *testing.T) {
 	})
 }
 
-// TestResolveAuthorized_MultiLevelExistenceOracle closes the finding
-// filed against this card (Mesh #b460ee1d): a name defined at a level of
+// TestResolveAuthorized_MultiLevelExistenceOracle ensures a name defined at a
+// level of tc's chain the principal cannot reach is never distinguishable,
 // tc's chain the principal cannot reach must never be distinguishable,
 // through ResolveAuthorized's success/failure, from that name not being
 // defined anywhere at all. principalCanReachContext (the context gate in

@@ -259,7 +259,7 @@ func TestE2ESealOnlyProcess(t *testing.T) {
 	}
 	addr := freeAddr(t)
 	env := []string{
-		"KEEP_DATABASE_URL=" + roleDSN, "KEEP_HTTP_ADDR=" + addr, "KEEP_RUNNER_ADDR=127.0.0.1:0",
+		"KEEP_DATABASE_URL=" + roleDSN, "KEEP_HTTP_ADDR=" + addr, "KEEP_BEHIND_TLS_PROXY=1", "KEEP_RUNNER_ADDR=127.0.0.1:0",
 		"KEEP_ROOT_KEY_FILE=" + rootKeyFile(t), "KEEP_ROOT_KEY_ID=local-v1", "KEEP_DEV_EPHEMERAL_TLS=1",
 		"KEEP_MESH_EXTENSION=1", "KEEP_MESH_SELF_ROTATE=",
 		"KEEP_MESH_SELF_ROTATE_ORG_ID=" + org.String(),
@@ -277,9 +277,18 @@ func TestE2ESealOnlyProcess(t *testing.T) {
 		denied = append(denied, id)
 	}
 
-	out, running, code := serve(t, plugin, 8*time.Second, probe, env...)
+	// The first start also asks for agent-key rotation without a token file:
+	// the rotators take the token the same start seals from the bootstrap
+	// file, so the store must reach them, already sealed.
+	bindings := filepath.Join(t.TempDir(), "bindings.json")
+	if err := os.WriteFile(bindings, []byte(`{"`+uuid.NewString()+`":"`+uuid.NewString()+`"}`), 0o600); err != nil {
+		t.Fatal("bindings fixture write failed")
+	}
+	rotateEnv := append(append([]string(nil), env...),
+		"KEEP_MESH_ROTATE_URL=https://mesh.invalid", "KEEP_MESH_ROTATE_TOKEN_FILE=", "KEEP_MESH_ROTATE_BINDINGS="+bindings)
+	out, running, code := serve(t, plugin, 8*time.Second, probe, rotateEnv...)
 	if !running {
-		t.Fatalf("plugin binary did not stay up in seal-only (exit %d): %q", code, out)
+		t.Fatalf("plugin binary did not stay up in seal-only with sealed agent-key rotation (exit %d): %q", code, out)
 	}
 	for _, want := range []string{"sealed from bootstrap file", "name=mesh-service-token", "fingerprint=kfp1:", "seal-only"} {
 		if !strings.Contains(out, want) {

@@ -376,7 +376,7 @@ func (e *Engine) deploy(ctx context.Context, run runRow, opts Options) (State, e
 		if e.afterFence != nil {
 			e.afterFence("deploy")
 		}
-		derr := e.deployer.Deploy(sctx, run.Ref, run.ID, Carrier{ID: s.CarrierID}, run.NewVersion)
+		derr := e.deployer.Deploy(withDeployAttempt(sctx, 1), run.Ref, run.ID, Carrier{ID: s.CarrierID}, run.NewVersion)
 		// Forward-only: the old key is gone and the new value is the only
 		// one, so a failed layout is tried again before it counts.
 		for try := 1; derr != nil && try < attempts && ctx.Err() == nil && sctx.Err() == nil; try++ {
@@ -384,7 +384,7 @@ func (e *Engine) deploy(ctx context.Context, run runRow, opts Options) (State, e
 			case <-ctx.Done():
 			case <-sctx.Done():
 			case <-time.After(opts.RetryDelay):
-				derr = e.deployer.Deploy(sctx, run.Ref, run.ID, Carrier{ID: s.CarrierID}, run.NewVersion)
+				derr = e.deployer.Deploy(withDeployAttempt(sctx, try+1), run.Ref, run.ID, Carrier{ID: s.CarrierID}, run.NewVersion)
 			}
 		}
 		if ctx.Err() != nil {
@@ -572,15 +572,18 @@ func (e *Engine) rollback(ctx context.Context, run runRow, opts Options) (State,
 	var required []string
 	for _, s := range steps {
 		switch s.Deploy {
-		case "ok":
+		case "ok", "failed":
+			// A carrier where deploy was attempted may hold the new value even if
+			// deploy later reported failure (for instance after a partial write or
+			// healthcheck timeout); put back and confirm the old version before
+			// revoking the new key.
 			todo = append(todo, s)
 			required = append(required, s.CarrierID)
-		case "failed", "pending":
-			// Refused, or not recorded: the layout may have left a part behind, or
-			// reached the carrier before the run lost its place (a step stays
-			// pending then). Put the old version back if possible; it does not
-			// decide the key, and a carrier that was never touched just gets the old
-			// version again.
+		case "pending":
+			// Not recorded: the layout may have reached the carrier before the run
+			// lost its place (a step stays pending then). Put the old version back
+			// if possible; it does not decide the key, and a carrier that was never
+			// touched just gets the old version again.
 			todo = append(todo, s)
 		}
 	}
@@ -623,7 +626,7 @@ func (e *Engine) rollback(ctx context.Context, run runRow, opts Options) (State,
 	}
 	var toRead []stepRow
 	for _, s := range todo {
-		if s.Deploy == "ok" && putBack[s.CarrierID] {
+		if (s.Deploy == "ok" && putBack[s.CarrierID]) || s.Deploy == "failed" {
 			toRead = append(toRead, s)
 		}
 	}
@@ -644,6 +647,16 @@ func (e *Engine) rollback(ctx context.Context, run runRow, opts Options) (State,
 		}
 		if errors.Is(context.Cause(sctx), ErrLeaseLost) {
 			lost.Store(true)
+			return true
+		}
+		// A carrier whose forward deploy failed and whose file/field is now
+		// confirmed absent cannot hold the new key, so it does not block revoking
+		// the new version. Every other carrier must read back healthy with a
+		// valid fingerprint that is not the new one's.
+		if s.Deploy == "failed" && verr == nil && rep.Healthy && rep.Absent && rep.Fingerprint == "" {
+			mu.Lock()
+			confirmed[s.CarrierID] = true
+			mu.Unlock()
 			return true
 		}
 		// The old version reads back healthy with a valid fingerprint that is not

@@ -121,14 +121,16 @@ func (g *Gates) Create(ctx context.Context, s gatecard.Spec) (string, error) {
 	}
 	if _, err = g.do(ctx, http.MethodPut, "/tasks/"+id+"/external-ref",
 		map[string]string{"external_ref": s.ExternalRef, "external_hash": s.RequestHash}, http.StatusOK); err == nil {
-		_, err = g.do(ctx, http.MethodPost, "/tasks/"+id+"/human-gate", map[string]any{
-			"reason": "Keep asks a person to approve or reject this request. Answer with the word approve or reject.",
-			"class":  "hard", "deadline": s.Deadline.UTC().Format(time.RFC3339),
-			// Mesh requires a default for a gate nobody answers. Reject: applied at
-			// the deadline it is not a person's decision, so Keep refuses it too.
-			"recommended_default": "reject",
-			"predicate":           json.RawMessage(gatePredicate),
-		}, http.StatusOK, http.StatusCreated)
+		if !s.NotificationOnly {
+			_, err = g.do(ctx, http.MethodPost, "/tasks/"+id+"/human-gate", map[string]any{
+				"reason": "Keep asks a person to approve or reject this request. Answer with the word approve or reject.",
+				"class":  "hard", "deadline": s.Deadline.UTC().Format(time.RFC3339),
+				// Mesh requires a default for a gate nobody answers. Reject: applied at
+				// the deadline it is not a person's decision, so Keep refuses it too.
+				"recommended_default": "reject",
+				"predicate":           json.RawMessage(gatePredicate),
+			}, http.StatusOK, http.StatusCreated)
+		}
 	}
 	if err != nil {
 		_ = g.Cancel(context.WithoutCancel(ctx), id, "request not bound")

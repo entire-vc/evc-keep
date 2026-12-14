@@ -252,6 +252,22 @@ mutate loop-stops-on-error 't=edit(s, "\"error_class\", \"rotation\")\n", "\"err
 mutate loop-pending-waits-interval 't=edit(s, "wait = min(every, restartCheckEvery)", "wait = every")'
 mutate loop-no-retry 't=edit(s, "			if attempt == maxRetries {", "			if true {")'
 mutate wire-without-plugin-accepted 't=edit(s, "	if opts.SelfRotate == nil {", "	if false {")'
+# The rotators get an untyped nil without a sealed store, never a typed nil ...
+mutate rotator-tokens-typed-nil 't=edit(s, "	if svc == nil {\n		return nil\n	}\n	return sealedTokenOnly{store: svc.store}", "	var st *svctoken.Store\n	if svc != nil {\n		st = svc.store\n	}\n	return st")'
+# ... and the token only: the store itself would hand the plugin Stage/Activate.
+mutate rotator-tokens-whole-store 't=edit(s, "	return sealedTokenOnly{store: svc.store}", "	return svc.store")'
+# The sealed token goes only to the origin of KEEP_MESH_SELF_ROTATE_URL; the core checks it before the plugin.
+src=cmd/keep-server/app/rotation.go
+mutate rotator-origin-unchecked 't=edit(s, "	if !sameOrigin(selfRotateURL, rotateURL) {", "	if false {")'
+mutate rotator-origin-presence-only 't=edit(s, "	if !sameOrigin(selfRotateURL, rotateURL) {", "	if selfRotateURL == \"\" {")'
+mutate rotator-origin-file-mode-checked 't=edit(s, " || get(\"KEEP_MESH_ROTATE_TOKEN_FILE\") != \"\" {", " {")'
+mutate rotator-origin-error-carries-value 't=edit(s, "		return errRotatorOrigin\n	}\n	return nil\n}", "		return fmt.Errorf(\"%w: %s\", errRotatorOrigin, rotateURL)\n	}\n	return nil\n}")'
+mutate rotator-origin-empty-host-ok 't=edit(s, "	return err == nil && p.Hostname() != \"\"", "	return err == nil && p != nil")'
+mutate rotator-origin-host-unchecked 't=edit(s, "	if !hasHostname(rotateURL) {", "	if false {")'
+mutate rotator-origin-first-error-carries-value 't=edit(s, "// an empty URL has no origin\n		return errRotatorOrigin", "// an empty URL has no origin\n		return fmt.Errorf(\"%w: %s\", errRotatorOrigin, rotateURL)")'
+mutate rotator-origin-without-plugin 't=edit(s, "func checkRotatorOrigin(opts Options, selfRotateURL string, lookup func(string) (string, bool)) error {\n	if opts.Rotators == nil {", "func checkRotatorOrigin(opts Options, selfRotateURL string, lookup func(string) (string, bool)) error {\n	if false {")'
+src=cmd/keep-server/app/main.go
+mutate rotator-origin-not-called 't=edit(s, "	if err := checkRotatorOrigin(opts, cfg.MeshSelfRotate.URL, os.LookupEnv); err != nil {", "	if err := error(nil); err != nil {")'
 # Reservation: a caller's provider_ref must not name the sealed service token.
 src=pkg/provider/provider.go
 tdir=. tpkg="./pkg/provider/ ./cmd/keep-server/app/"

@@ -47,7 +47,9 @@ func ValidEventID(id string) bool { return eventIDRe.MatchString(id) }
 // and link-local addresses (see NewVerifier). The loopback http form is the
 // only way to reach a local host.
 func ValidMeshURL(s string) bool {
-	if len(s) > 512 {
+	// A bare trailing '?' or '#' parses to an empty query or fragment, so the
+	// characters themselves are refused: SubjectRef would refuse the address.
+	if len(s) > 512 || strings.ContainsAny(s, "?#") {
 		return false
 	}
 	u, err := url.Parse(s)

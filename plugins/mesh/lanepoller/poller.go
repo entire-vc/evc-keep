@@ -17,11 +17,13 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/entire-vc/evc-keep/pkg/fingerprint"
@@ -41,8 +43,10 @@ var (
 )
 
 const (
-	maxBody    = 1 << 20
-	runTimeout = 30 * time.Second
+	maxBody         = 1 << 20
+	maxStdout       = 64 << 10
+	runTimeout      = 30 * time.Second
+	defaultExecPATH = "/usr/local/bin:/usr/bin:/bin"
 )
 
 // Request is one claimed restart; exactly the fields the server sends.
@@ -118,23 +122,57 @@ func New(cfg Config) (*Poller, error) {
 	return &Poller{cfg: cfg, base: u}, nil
 }
 
+func execPATH() string {
+	if p := strings.TrimSpace(os.Getenv("KEEP_POLLER_PATH")); p != "" {
+		return p
+	}
+	return defaultExecPATH
+}
+
+type limitedWriter struct {
+	buf   bytes.Buffer
+	limit int
+}
+
+func (w *limitedWriter) Write(p []byte) (int, error) {
+	rem := w.limit - w.buf.Len()
+	if rem > 0 {
+		if len(p) <= rem {
+			w.buf.Write(p)
+		} else {
+			w.buf.Write(p[:rem])
+		}
+	}
+	return len(p), nil
+}
+
 // ExecRunner runs the wrapper with the lane as its only argument and an empty
-// environment apart from PATH, so no lane or operator secret is inherited.
+// environment apart from PATH and HOME, so no lane or operator secret is inherited.
 func ExecRunner(ctx context.Context, script, lane string) (string, int, error) {
 	ctx, cancel := context.WithTimeout(ctx, runTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, script, lane) //nolint:gosec // script is operator config, checked absolute in New; lane is allowlisted
 	cmd.WaitDelay = 2 * time.Second               // a child holding stdout open must not outlive the timeout
-	cmd.Env = []string{"PATH=/usr/bin:/bin:/opt/homebrew/bin", "HOME=" + homeOf()}
-	var out bytes.Buffer
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		if cmd.Process != nil {
+			return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		}
+		return nil
+	}
+	cmd.Env = []string{"PATH=" + execPATH(), "HOME=" + homeOf()}
+	out := limitedWriter{limit: maxStdout}
 	cmd.Stdout = &out
 	err := cmd.Run()
+	if ctx.Err() != nil {
+		return "", -1, ctx.Err()
+	}
 	var ee *exec.ExitError
 	switch {
 	case err == nil:
-		return out.String(), 0, nil
+		return out.buf.String(), 0, nil
 	case errors.As(err, &ee):
-		return out.String(), ee.ExitCode(), nil
+		return out.buf.String(), ee.ExitCode(), nil
 	default:
 		return "", -1, err
 	}
@@ -202,19 +240,31 @@ func (p *Poller) handle(ctx context.Context, r Request) error {
 	return nil
 }
 
-// classify maps the wrapper outcome to an ack result. The wrapper exits 0 both
-// when it closed a session and when none was running; it says which on stdout.
+// classify maps the wrapper outcome to an ack result. The wrapper exits 0 and
+// reports a structured JSON status object on stdout: {"status":"ok"} when it
+// restarted the lane or {"status":"nothing_running"} when nothing was active.
 func classify(stdout string, code int, err error) string {
 	if err != nil || code != 0 {
 		return ResultFailed
 	}
+	var msg struct {
+		Status string `json:"status"`
+	}
 	lines := strings.Split(strings.TrimSpace(stdout), "\n")
 	nothing := false
 	for _, l := range lines {
-		if strings.Contains(l, "session mr-") && strings.Contains(l, "closed") {
-			return ResultOK
+		l = strings.TrimSpace(l)
+		if l == "" || !strings.HasPrefix(l, "{") {
+			continue
 		}
-		if strings.Contains(l, "(nothing running)") {
+		msg.Status = ""
+		if json.Unmarshal([]byte(l), &msg) != nil {
+			continue
+		}
+		switch msg.Status {
+		case ResultOK:
+			return ResultOK
+		case ResultNothingRunning:
 			nothing = true
 		}
 	}

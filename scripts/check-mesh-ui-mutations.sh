@@ -67,9 +67,18 @@ mutate csp-headers-noop      $U '	meshUIHeaders(w, origins)
 	u.secretsPage' '	u.secretsPage' TestMeshUIFrameAncestorsAreOnlyTheInstalledMesh
 pkg=./internal/api
 mutate csp-origin-filter-off $U 'if strings.ContainsAny(o, " ;,'"'"'\"\r\n\t*") {' 'if false {' TestMeshUIFrameOrigin
-# Entry: token exchange, redirect that drops it, cookie attributes, TLS only.
+# Entry: query token auth removed, cookie attributes, TLS only.
 pkg=./cmd/keep-server/app
-mutate token-kept-in-url     $U 'http.Redirect(w, r, "/mesh/ui/secrets", http.StatusSeeOther)' 'http.Redirect(w, r, r.URL.RequestURI(), http.StatusSeeOther)' TestMeshUI
+mutate query-token-accepted  $U 'func (u *meshUI) secrets(w http.ResponseWriter, r *http.Request) {
+	s, origins, ok, handled := u.sessionWithLimit(w, r)' 'func (u *meshUI) secrets(w http.ResponseWriter, r *http.Request) {
+	if tok := r.URL.Query().Get("token"); tok != "" {
+		if h, _, err := u.m.deps.Federation.SignIn(r.Context(), meshext.NewContextToken(tok)); err == nil {
+			u.setCookie(w, h)
+			http.Redirect(w, r, "/mesh/ui/secrets", http.StatusSeeOther)
+			return
+		}
+	}
+	s, origins, ok, handled := u.sessionWithLimit(w, r)' TestMeshUIRefusesWithoutAValidContext
 mutate cookie-not-httponly   $U 'Path: meshUIPath, HttpOnly: true,' 'Path: meshUIPath, HttpOnly: false,' TestMeshUI
 mutate cookie-not-secure     $U 'HttpOnly: true, Secure: true,' 'HttpOnly: true, Secure: false,' TestMeshUI
 mutate cookie-samesite-lax   $U 'SameSite: http.SameSiteNoneMode, Partitioned: true' 'SameSite: http.SameSiteLaxMode, Partitioned: true' TestMeshUI

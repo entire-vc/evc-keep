@@ -55,7 +55,7 @@ func TestTargetsAttack_DarwinACLVariants(t *testing.T) {
 					// reaches ACL checking at all. A hardcoded "NAME" here made
 					// every file/* subtest pass for that unrelated reason instead
 					// of exercising checkDirACL/checkACL, which made the ACL
-					// guard on this kind untested (found reviewing MR !31).
+					// guard on this kind untested (found in earlier review).
 					field = ""
 				}
 				_, err := targets.Write(tgt(kind, p, field), secret.New([]byte("v")), nil, nil, fpKey(t))

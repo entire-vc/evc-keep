@@ -895,3 +895,71 @@ func TestExecHostWithoutIsolationRefuses(t *testing.T) {
 		t.Fatal("the child ran on a host that cannot isolate it")
 	}
 }
+
+func TestSystemdCredPlaintextFallbackPropagatesFromPolicy(t *testing.T) {
+	if _, err := os.Stat("/usr/bin/systemd-creds"); err == nil {
+		// On hosts with /usr/bin/systemd-creds installed, the binary is used directly;
+		// still verify option wiring from policy flags.
+		if got := deployWriteOptions(runnerproto.HostPolicy{SystemdCredPlaintextFallback: false}, nil); len(got) != 0 {
+			t.Fatalf("got %d options when disabled, want 0", len(got))
+		}
+		if got := deployWriteOptions(runnerproto.HostPolicy{SystemdCredPlaintextFallback: true}, nil); len(got) != 1 {
+			t.Fatalf("got %d options when enabled, want 1", len(got))
+		}
+		return
+	}
+
+	for _, allow := range []bool{false, true} {
+		name := "disabled"
+		if allow {
+			name = "enabled"
+		}
+		t.Run(name, func(t *testing.T) {
+			e := newEnv(t)
+			credPath := filepath.Join(e.dir, "api_token.cred")
+			e.policy.SystemdCredPlaintextFallback = allow
+			e.policy.Targets = []runnerproto.TargetRule{{
+				Kind:         runnerproto.TargetSystemdCredential,
+				PathPrefixes: []string{e.dir},
+			}}
+			e.r.Policy = e.policy
+			j := e.job(func(j *runnerproto.Job) {
+				j.Target = runnerproto.Target{
+					Kind: runnerproto.TargetSystemdCredential,
+					Path: credPath,
+					Mode: 0o600,
+					UID:  int64(os.Geteuid()),
+					GID:  int64(os.Getegid()),
+				}
+			})
+			e.once()
+			res := e.f.results[j.JobID]
+			if !allow {
+				if res.OK || res.ErrorClass != runnerproto.ErrClassPolicyDenied {
+					t.Fatalf("result with fallback disabled = %+v, want policy_denied", res)
+				}
+				if _, err := os.Stat(credPath); !os.IsNotExist(err) {
+					t.Fatalf("credential file created when fallback disabled: err=%v", err)
+				}
+				return
+			}
+			if !res.OK || res.ErrorClass != "" || res.Fingerprint != j.ExpectedFingerprint {
+				t.Fatalf("result with fallback enabled = %+v, want ok with fp %q", res, j.ExpectedFingerprint)
+			}
+			fi, err := os.Lstat(credPath)
+			if err != nil {
+				t.Fatalf("stat credential file: %v", err)
+			}
+			if fi.Mode().Perm() != 0o600 {
+				t.Fatalf("credential file mode = %o, want 0600", fi.Mode().Perm())
+			}
+			logs := e.logbuf.String()
+			if !strings.Contains(logs, "plaintext_fallback") || !strings.Contains(logs, string(runnerproto.TargetSystemdCredential)) {
+				t.Fatalf("fallback notice missing from logs: %s", logs)
+			}
+			if e.c.In(logs) || strings.Contains(logs, credPath) {
+				t.Fatalf("logs leaked secret canary or target path: %s", logs)
+			}
+		})
+	}
+}

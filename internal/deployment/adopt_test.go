@@ -233,6 +233,9 @@ func TestAdoptionPolicyNeedsExactDestinationAndSeparatePermission(t *testing.T) 
 	if d, err := EvaluateAdoption(p, host, secret, "dev", target); err != nil || d != Allow {
 		t.Fatal("exact positive control did not allow")
 	}
+	if d, err := Evaluate(p, host, secret, "dev", target, true); err != nil || d != ApprovalRequired {
+		t.Fatal("adoption rule implicitly authorized deploy")
+	}
 	for _, change := range []func(*Policy){
 		func(p *Policy) {
 			p.AdoptionRules = nil

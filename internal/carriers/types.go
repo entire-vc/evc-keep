@@ -17,6 +17,14 @@ var (
 	ErrFingerprint = errors.New("carriers: fingerprint rejected")
 	ErrDeployment  = errors.New("carriers: deployment not confirmed")
 	ErrInternal    = errors.New("carriers: database operation failed")
+	// ErrApprovalRequired: retiring a carrier of a prod secret waits for a
+	// second human admin; the frozen request has been stored.
+	ErrApprovalRequired = errors.New("carriers: retire approval required")
+	// ErrApprovalRefused: the retire approval of this request id was
+	// rejected or expired; nothing changed.
+	ErrApprovalRefused = errors.New("carriers: retire approval refused")
+	// ErrConflict: the request id names another carrier or requester.
+	ErrConflict = errors.New("carriers: request id already used")
 )
 
 type State string
@@ -25,6 +33,10 @@ const (
 	Registered State = "registered"
 	Stale      State = "stale"
 	Unknown    State = "unknown"
+	// Retired: a human admin took the destination out of management. The
+	// row and its history stay; it is skipped by verify, rotation and
+	// deployment, and discovery reports its file as sprawl.
+	Retired State = "retired"
 )
 
 // Metadata identifies an approved destination. TargetField distinguishes
@@ -58,6 +70,10 @@ type Registration struct {
 	Version  string
 	Metadata
 	LastFP string
+	// EvidenceAt is when the deployment job proving the registration was
+	// requested. A retired carrier of the place comes back only on evidence
+	// requested after its retire; the zero time revives nothing.
+	EvidenceAt time.Time
 }
 
 // Carrier is an internal persistence record, not an API response DTO.
@@ -78,6 +94,7 @@ type Carrier struct {
 	CreatedAt        time.Time
 	UpdatedAt        time.Time
 	LastVerifiedAt   *time.Time
+	RetiredAt        *time.Time
 }
 
 // DeploymentHook is invoked by the orchestrator only after an authenticated

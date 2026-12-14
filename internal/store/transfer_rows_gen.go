@@ -17,12 +17,24 @@ type OrganizationRow struct {
 	Name      string    `json:"name"`
 	CreatedAt time.Time `json:"created_at"`
 	KeyLevel  string    `json:"key_level"`
+	// ConsoleRequire2FA travels with the organization: an import never
+	// silently drops the second-factor requirement.
+	ConsoleRequire2FA        bool    `json:"console_require_2fa"`
+	ConsoleOIDCIssuer        *string `json:"console_oidc_issuer"`
+	ConsoleOIDCClientID      *string `json:"console_oidc_client_id"`
+	ConsoleOIDCSubjectScheme string  `json:"console_oidc_subject_scheme"`
+	ConsoleOIDCEnabled       bool    `json:"console_oidc_enabled"`
+	ConsoleTokenLogin        bool    `json:"console_token_login"`
 }
 
-func (r *OrganizationRow) scanDest() []any { return []any{&r.ID, &r.Name, &r.CreatedAt, &r.KeyLevel} }
-func (r OrganizationRow) args() []any      { return []any{r.ID, r.Name, r.CreatedAt, r.KeyLevel} }
+func (r *OrganizationRow) scanDest() []any {
+	return []any{&r.ID, &r.Name, &r.CreatedAt, &r.KeyLevel, &r.ConsoleRequire2FA, &r.ConsoleOIDCIssuer, &r.ConsoleOIDCClientID, &r.ConsoleOIDCSubjectScheme, &r.ConsoleOIDCEnabled, &r.ConsoleTokenLogin}
+}
+func (r OrganizationRow) args() []any {
+	return []any{r.ID, r.Name, r.CreatedAt, r.KeyLevel, r.ConsoleRequire2FA, r.ConsoleOIDCIssuer, r.ConsoleOIDCClientID, r.ConsoleOIDCSubjectScheme, r.ConsoleOIDCEnabled, r.ConsoleTokenLogin}
+}
 
-var organizationCols = []string{"id", "name", "created_at", "key_level"}
+var organizationCols = []string{"id", "name", "created_at", "key_level", "console_require_2fa", "console_oidc_issuer", "console_oidc_client_id", "console_oidc_subject_scheme", "console_oidc_enabled", "console_token_login"}
 
 // UserRow is one row of users in the scoped-transfer snapshot.
 type UserRow struct {
@@ -46,23 +58,24 @@ var userCols = []string{"id", "org_id", "email", "created_at", "external_ref", "
 
 // AgentRow is one row of agents in the scoped-transfer snapshot.
 type AgentRow struct {
-	ID            uuid.UUID `json:"id"`
-	OrgID         uuid.UUID `json:"org_id"`
-	SponsorUserID uuid.UUID `json:"sponsor_user_id"`
-	Name          string    `json:"name"`
-	CreatedAt     time.Time `json:"created_at"`
-	ExternalRef   *string   `json:"external_ref"`
-	Status        string    `json:"status"`
+	ID                 uuid.UUID `json:"id"`
+	OrgID              uuid.UUID `json:"org_id"`
+	SponsorUserID      uuid.UUID `json:"sponsor_user_id"`
+	Name               string    `json:"name"`
+	CreatedAt          time.Time `json:"created_at"`
+	ExternalRef        *string   `json:"external_ref"`
+	Status             string    `json:"status"`
+	IntegrationProfile string    `json:"integration_profile"`
 }
 
 func (r *AgentRow) scanDest() []any {
-	return []any{&r.ID, &r.OrgID, &r.SponsorUserID, &r.Name, &r.CreatedAt, &r.ExternalRef, &r.Status}
+	return []any{&r.ID, &r.OrgID, &r.SponsorUserID, &r.Name, &r.CreatedAt, &r.ExternalRef, &r.Status, &r.IntegrationProfile}
 }
 func (r AgentRow) args() []any {
-	return []any{r.ID, r.OrgID, r.SponsorUserID, r.Name, r.CreatedAt, r.ExternalRef, r.Status}
+	return []any{r.ID, r.OrgID, r.SponsorUserID, r.Name, r.CreatedAt, r.ExternalRef, r.Status, r.IntegrationProfile}
 }
 
-var agentCols = []string{"id", "org_id", "sponsor_user_id", "name", "created_at", "external_ref", "status"}
+var agentCols = []string{"id", "org_id", "sponsor_user_id", "name", "created_at", "external_ref", "status", "integration_profile"}
 
 // ServiceRow is one row of services in the scoped-transfer snapshot.
 type ServiceRow struct {
@@ -216,30 +229,32 @@ var overrideLockCols = []string{"id", "org_id", "scope_level", "scope_id", "sele
 
 // SecretRow is one row of secrets in the scoped-transfer snapshot.
 type SecretRow struct {
-	ID              uuid.UUID `json:"id"`
-	OrgID           uuid.UUID `json:"org_id"`
-	ScopeLevel      string    `json:"scope_level"`
-	ScopeID         uuid.UUID `json:"scope_id"`
-	Name            string    `json:"name"`
-	Class           string    `json:"class"`
-	Type            string    `json:"type"`
-	StoreID         uuid.UUID `json:"store_id"`
-	ProviderRef     string    `json:"provider_ref"`
-	Description     *string   `json:"description"`
-	Status          string    `json:"status"`
-	CreatedAt       time.Time `json:"created_at"`
-	UpdatedAt       time.Time `json:"updated_at"`
-	DeployedVersion *string   `json:"deployed_version"`
+	ID              uuid.UUID  `json:"id"`
+	OrgID           uuid.UUID  `json:"org_id"`
+	ScopeLevel      string     `json:"scope_level"`
+	ScopeID         uuid.UUID  `json:"scope_id"`
+	Name            string     `json:"name"`
+	Class           string     `json:"class"`
+	Type            string     `json:"type"`
+	StoreID         uuid.UUID  `json:"store_id"`
+	ProviderRef     string     `json:"provider_ref"`
+	Description     *string    `json:"description"`
+	Status          string     `json:"status"`
+	CreatedAt       time.Time  `json:"created_at"`
+	UpdatedAt       time.Time  `json:"updated_at"`
+	DeployedVersion *string    `json:"deployed_version"`
+	ExpiresAt       *time.Time `json:"expires_at"`
+	RotateEvery     *int64     `json:"rotate_every"`
 }
 
 func (r *SecretRow) scanDest() []any {
-	return []any{&r.ID, &r.OrgID, &r.ScopeLevel, &r.ScopeID, &r.Name, &r.Class, &r.Type, &r.StoreID, &r.ProviderRef, &r.Description, &r.Status, &r.CreatedAt, &r.UpdatedAt, &r.DeployedVersion}
+	return []any{&r.ID, &r.OrgID, &r.ScopeLevel, &r.ScopeID, &r.Name, &r.Class, &r.Type, &r.StoreID, &r.ProviderRef, &r.Description, &r.Status, &r.CreatedAt, &r.UpdatedAt, &r.DeployedVersion, &r.ExpiresAt, &r.RotateEvery}
 }
 func (r SecretRow) args() []any {
-	return []any{r.ID, r.OrgID, r.ScopeLevel, r.ScopeID, r.Name, r.Class, r.Type, r.StoreID, r.ProviderRef, r.Description, r.Status, r.CreatedAt, r.UpdatedAt, r.DeployedVersion}
+	return []any{r.ID, r.OrgID, r.ScopeLevel, r.ScopeID, r.Name, r.Class, r.Type, r.StoreID, r.ProviderRef, r.Description, r.Status, r.CreatedAt, r.UpdatedAt, r.DeployedVersion, r.ExpiresAt, r.RotateEvery}
 }
 
-var secretCols = []string{"id", "org_id", "scope_level", "scope_id", "name", "class", "type", "store_id", "provider_ref", "description", "status", "created_at", "updated_at", "deployed_version"}
+var secretCols = []string{"id", "org_id", "scope_level", "scope_id", "name", "class", "type", "store_id", "provider_ref", "description", "status", "created_at", "updated_at", "deployed_version", "expires_at", "rotate_every"}
 
 // SecretVersionRow is one row of secret_versions in the scoped-transfer snapshot.
 type SecretVersionRow struct {

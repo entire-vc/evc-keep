@@ -9,7 +9,7 @@ import (
 // Summary counts the destinations of one secret against its current version
 // (the newest enabled one). InSync: registered at the current version. Stale:
 // marked stale, or registered at an older version. Unknown: not verified.
-// Total is their sum.
+// Total is their sum. Retired carriers are not counted.
 type Summary struct {
 	Total, InSync, Stale, Unknown int
 }
@@ -29,7 +29,7 @@ func (r *Repository) Summary(ctx context.Context, org uuid.UUID) (map[uuid.UUID]
    LEFT JOIN LATERAL (SELECT provider_version AS v FROM secret_versions v
                        WHERE v.org_id=c.org_id AND v.secret_id=c.secret_id AND NOT v.disabled
                        ORDER BY v.seal_seq DESC LIMIT 1) cur ON true
-  WHERE c.org_id=$1
+  WHERE c.org_id=$1 AND c.state<>'retired'
   GROUP BY c.secret_id`, org)
 	if err != nil {
 		return nil, ErrInternal // Summary query failed; never expose its error.

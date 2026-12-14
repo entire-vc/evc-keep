@@ -31,31 +31,6 @@ func principalToTenancy(p identity.Principal) tenancy.Principal {
 	return tp
 }
 
-// reachableScopes is the []tenancy.Scope shape [catalog.Catalog.Meta]'s own
-// reachable parameter expects: tc's declared context chain (org, and
-// workspace/project when tc sets them) plus tc.Principal's own effective
-// user scope, if it has one. It trusts tc's own fields and does no
-// existence validation against the database — an invented ancestor id here
-// grants nothing, since Meta only ever matches a scope a secret's row
-// actually carries (see orgfilter_test.go's own reachable-set construction,
-// which this mirrors).
-func reachableScopes(tc tenancy.Context) []tenancy.Scope {
-	out := []tenancy.Scope{tenancy.Org(tc.Org)}
-	if tc.Workspace != uuid.Nil {
-		out = append(out, tenancy.Scope{Level: tenancy.LevelWorkspace, ID: tc.Workspace})
-	}
-	if tc.Project != uuid.Nil {
-		out = append(out, tenancy.Scope{Level: tenancy.LevelProject, ID: tc.Project})
-	}
-	switch tc.Principal.Kind {
-	case tenancy.PrincipalUser:
-		out = append(out, tenancy.Scope{Level: tenancy.LevelUser, ID: tc.Principal.ID})
-	case tenancy.PrincipalAgent:
-		out = append(out, tenancy.Scope{Level: tenancy.LevelUser, ID: tc.Principal.SponsorUserID})
-	}
-	return out
-}
-
 // scopeFromQuery parses the "scope_level" and "scope_id" query parameters
 // shared by every route in this file that names an exact scope directly
 // (rather than resolving one by name) — never trusting org_id from

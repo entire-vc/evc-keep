@@ -45,6 +45,8 @@ script execpolicy      roots=pkg/execpolicy always
 script providertest    roots=pkg/provider/providertest always
 script bootstrap-org   roots=cmd/keep-server,internal/tenancy,internal/identity,internal/audit,internal/builtin/orgpki,internal/catalog,internal/store
 script identity        roots=internal/identity,internal/obs,internal/reqid,internal/tokenshape,cmd/keep-server always
+script bb-device       roots=internal/api,internal/identity,internal/store
+script bb-device-connect roots=internal/api
 script identity-attack roots=internal/identity,internal/obs,internal/testutil/canary,test/... always
 script audit           roots=internal/audit,internal/obs,cmd/keep-server always
 script loghygiene      roots=internal/store,internal/testutil/pgscratch,cmd/keep-server always
@@ -64,9 +66,12 @@ script runner-enroll   roots=cmd/keep-runner,cmd/keep-server,cmd/keep,internal/a
 script netns           roots=internal/runner/execrun
 script approvals       roots=internal/api,internal/deployment,internal/identity,internal/notify,cmd/keep-server
 script console-exec-predicate roots=internal/api
+script runner-metadata roots=internal/api
+script oidc            roots=internal/identity/oidc,cmd/keep-server
 script tenancy         roots=internal/tenancy,internal/catalog,internal/identity
 script carriers        roots=internal/carriers
 script rotation        roots=internal/rotation,test/security
+script rotation-history roots=internal/api,internal/rotation
 script rotate-audit    roots=internal/rotation,internal/api,internal/audit,internal/deployment,cmd/keep-server
 script rotation-wiring roots=cmd/keep-server,internal/rotation/...,internal/intake/...,internal/api,internal/store,internal/deployment
 script mesh-plugin     roots=cmd/keep-server/app,internal/config,pkg/provider,pkg/provider/svctoken,pkg/rotation,pkg/secret
@@ -79,6 +84,7 @@ script keylevel-reconcile roots=cmd/keep-server,internal/builtin,internal/reqid,
 script listening roots=cmd/keep-server/app
 script mesh-ui         roots=cmd/keep-server,internal/api,internal/meshext,internal/testutil/meshfake,internal/identity,internal/store
 script mesh-ui-browser roots=cmd/keep-server,internal/api,internal/meshext,internal/testutil/meshfake,internal/identity,internal/store
+script console-login-browser roots=internal/api
 script meshgate        roots=internal/meshgate,pkg/gatecard,internal/deployment,internal/api,cmd/keep-server,internal/store
 script mesh-hierarchy  roots=cmd/keep-server,internal/api,internal/meshext,internal/builtin,internal/store
 script mesh-metadata   roots=cmd/keep-server,internal/api,internal/builtin,internal/audit,internal/store
@@ -105,9 +111,9 @@ path mesh-extension.keep-rotator.json -> pkg cmd/keep-server
 # run on it.
 # The lane poller is in the same module; besides the module suites, its own
 # mutation script runs on it (first matching rule wins, so these come first).
-path plugins/mesh/lanepoller/** -> script lanepoller,mesh-plugin,mesh-rotation-e2e,meshgate
-path plugins/mesh/cmd/keep-lane-poller/** -> script lanepoller,mesh-plugin,mesh-rotation-e2e,meshgate
-path plugins/mesh/** -> script mesh-plugin,mesh-rotation-e2e,meshgate
+path plugins/mesh/lanepoller/** -> script lanepoller,mesh-plugin,mesh-rotation-e2e,meshgate,bb-decision
+path plugins/mesh/cmd/keep-lane-poller/** -> script lanepoller,mesh-plugin,mesh-rotation-e2e,meshgate,bb-decision
+path plugins/mesh/** -> script mesh-plugin,mesh-rotation-e2e,meshgate,bb-decision
 
 # ── cannot change a mutation result ──────────────────────────────────────
 # The executable docs check and its red runs read these two.
@@ -119,10 +125,8 @@ path NOTICE -> inert
 # Read only by the tests of deploy and internal/version, which no mutation
 # script runs; the image itself is built and smoke-tested outside post-review.
 path Dockerfile -> inert
-# Read only by internal/api's openapi_test, which compares it with the route
-# table. On main both sides agree (full-tests is a merge gate), so a mutant of
-# the route table is killed the same way whatever the document says.
-path api/openapi.yaml -> inert
+# The deployment context guard mutates this closed request schema.
+path api/openapi.yaml -> script bb-decision
 #
 # Deliberately not here:
 # - .gitlab-ci.yml: the selector compares job definitions and selects the
@@ -133,3 +137,6 @@ path api/openapi.yaml -> inert
 # - internal/zonecheck/plaintext_api.txt: the export list of the plaintext
 #   zone. A change moves the boundary every security-zone suite relies on,
 #   so it selects everything (fixed rule in the selector).
+
+script bb-profile roots=internal/api,internal/identity,internal/catalog,internal/audit,internal/deployment,internal/store
+script bb-decision roots=internal/api,internal/deployment,internal/meshgate,pkg/gatecard,internal/store,cmd/keep-server/app

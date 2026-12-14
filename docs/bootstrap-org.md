@@ -69,6 +69,12 @@ KEEP_DATABASE_URL=... keep-server issue-admin-token --org-id <uuid> \
 To find the admin user id of an organization, query
 `SELECT user_id FROM memberships WHERE org_id = '<org_id>' AND scope = 'org:<org_id>' AND role = 'admin'`.
 
+To make another user of the organization an admin (or remove one), use
+[`org-admin`](org-admin.md) instead of editing `memberships`.
+
+For a separate agent sponsored by an existing admin, see
+[`provision-agent` and `agent-grants`](provision-agent.md).
+
 ## The default store
 
 Creating a secret needs a store bound at its scope or at one of its ancestors;

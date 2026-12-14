@@ -13,6 +13,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/entire-vc/evc-keep/internal/audit"
+	"github.com/entire-vc/evc-keep/internal/identity"
 	"github.com/entire-vc/evc-keep/internal/tenancy"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -21,6 +22,8 @@ import (
 // ErrRevisionMismatch is a policy replacement whose expected revision is not
 // the stored one; nothing is written.
 var ErrRevisionMismatch = errors.New("deployment: policy revision changed")
+
+const defaultDeploysPerHour = 10
 
 // PolicyError names the first rule a replacement refuses. Its message holds
 // field paths and fixed text only, never caller input.
@@ -52,6 +55,33 @@ type PolicyChangeResult struct {
 	Added, Removed                  []string
 }
 
+// GetPolicy returns the policy and its revision from the same database row.
+// Revision zero identifies an organization with no explicit policy.
+func (r *Repo) GetPolicy(ctx context.Context, org uuid.UUID) (Policy, int64, int, error) {
+	if r == nil || r.pool == nil {
+		return Policy{}, 0, 0, ErrUnavailable
+	}
+	var raw []byte
+	var revision int64
+	var limit int
+	err := r.pool.QueryRow(ctx, `SELECT rules,revision,max_deploys_per_hour FROM deployment_policies WHERE org_id=$1`, org).
+		Scan(&raw, &revision, &limit)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Policy{Rules: []Rule{}}, 0, defaultDeploysPerHour, nil
+	}
+	if err != nil {
+		return Policy{}, 0, 0, ErrUnavailable
+	}
+	policy, err := DecodePolicy(raw)
+	if err != nil {
+		return Policy{}, 0, 0, ErrUnavailable
+	}
+	if policy.Rules == nil {
+		policy.Rules = []Rule{}
+	}
+	return policy, revision, limit, nil
+}
+
 // DecodePolicy reads one policy object and nothing else: a value that is not
 // an object (null would decode to an empty policy), an unknown field or any
 // data after the object is refused.
@@ -76,6 +106,25 @@ func DecodePolicy(data []byte) (Policy, error) {
 // with its audit record. The organization row is locked first, as Submit
 // does, so a policy edit and a deployment decision never interleave.
 func (r *Repo) SetPolicy(ctx context.Context, c PolicyChange) (PolicyChangeResult, error) {
+	return r.setPolicy(ctx, c, nil)
+}
+
+// SetConsolePolicy uses the same policy and audit transaction as SetPolicy
+// and derives the tenant and audit actor from the authenticated session.
+func (r *Repo) SetConsolePolicy(ctx context.Context, session identity.Session, c PolicyChange) (PolicyChangeResult, error) {
+	if session.AAL != identity.AAL2 {
+		return PolicyChangeResult{}, identity.ErrConsoleOrgAdmin
+	}
+	if c.ExpectRevision < 0 || c.MaxPerHour < 1 || c.MaxPerHour > 1000 {
+		return PolicyChangeResult{}, ErrInvalidArgument
+	}
+	admin := session.Principal
+	c.OrgID = admin.OrgID
+	c.Actor = audit.Actor{Type: audit.ActorUser, ID: admin.ID.String(), Via: audit.ViaConsole}
+	return r.setPolicy(ctx, c, &admin)
+}
+
+func (r *Repo) setPolicy(ctx context.Context, c PolicyChange, admin *identity.Principal) (PolicyChangeResult, error) {
 	if r == nil || r.pool == nil || r.journal == nil {
 		return PolicyChangeResult{}, ErrUnavailable
 	}
@@ -105,12 +154,14 @@ func (r *Repo) SetPolicy(ctx context.Context, c PolicyChange) (PolicyChangeResul
 		}
 		return PolicyChangeResult{}, ErrUnavailable
 	}
-	if err = checkPolicyRefs(ctx, tx, c.OrgID, c.Policy); err != nil {
-		return PolicyChangeResult{}, err
+	if admin != nil {
+		if err = identity.RequireConsoleOrgAdminTx(ctx, tx, *admin); err != nil {
+			return PolicyChangeResult{}, err
+		}
 	}
 	prev := Policy{Rules: []Rule{}}
 	var prevRaw []byte
-	res := PolicyChangeResult{PrevMaxPerHour: 10}
+	res := PolicyChangeResult{PrevMaxPerHour: defaultDeploysPerHour}
 	err = tx.QueryRow(ctx, `SELECT rules,max_deploys_per_hour,revision FROM deployment_policies WHERE org_id=$1 FOR UPDATE`, c.OrgID).
 		Scan(&prevRaw, &res.PrevMaxPerHour, &res.PrevRevision)
 	switch {
@@ -124,6 +175,9 @@ func (r *Repo) SetPolicy(ctx context.Context, c PolicyChange) (PolicyChangeResul
 	}
 	if c.ExpectRevision >= 0 && c.ExpectRevision != res.PrevRevision {
 		return PolicyChangeResult{}, ErrRevisionMismatch
+	}
+	if err = checkPolicyRefs(ctx, tx, c.OrgID, c.Policy); err != nil {
+		return PolicyChangeResult{}, err
 	}
 	res.MaxPerHour = res.PrevMaxPerHour
 	if c.MaxPerHour > 0 {

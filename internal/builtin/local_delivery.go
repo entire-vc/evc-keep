@@ -87,6 +87,25 @@ func (l *Local) SealMaterial(ctx context.Context, s dispatch.Snapshot, recipient
 		return runnerproto.ValueEnvelope{}, err
 	}
 	defer k.Wipe()
+	if s.Job.Exec.HasVersionPair() {
+		ex := s.Job.Exec
+		var version string
+		err := tx.QueryRow(ctx, `SELECT provider_version FROM secret_versions
+		 WHERE org_id=$1 AND secret_id=$2 AND provider_version=$3 AND fingerprint=$4 AND disabled=false
+		 FOR SHARE`, s.Job.OrgID, s.SecretID, ex.ReplacementVersion, ex.ReplacementFingerprint).Scan(&version)
+		if err != nil {
+			return runnerproto.ValueEnvelope{}, ErrDeliveryMaterial
+		}
+		replacement, replacementMeta, err := p.Resolve(ctx, provider.Ref{Path: s.ProviderRef, Version: version})
+		if err != nil {
+			return runnerproto.ValueEnvelope{}, ErrDeliveryMaterial
+		}
+		defer replacement.Wipe()
+		if replacementMeta.Version != version {
+			return runnerproto.ValueEnvelope{}, ErrDeliveryMaterial
+		}
+		return sealVersionPair(s.Job, recipient, v, replacement, k)
+	}
 	return SealRunnerMaterial(s.Job, recipient, v, k)
 }
 

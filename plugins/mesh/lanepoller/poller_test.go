@@ -5,13 +5,16 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -124,10 +127,10 @@ func TestClaimRunAck(t *testing.T) {
 		code int
 		want string
 	}{
-		{"closed", "Test: session mr-Test closed\nTest: online in runner status\n", 0, lanepoller.ResultOK},
-		{"nothing", "Test: no session mr-Test (nothing running)\n", 0, lanepoller.ResultNothingRunning},
+		{"ok", "{\"status\":\"ok\"}\n", 0, lanepoller.ResultOK},
+		{"nothing", "{\"status\":\"nothing_running\"}\n", 0, lanepoller.ResultNothingRunning},
 		{"exit2", "refused\n", 2, lanepoller.ResultFailed},
-		{"exit2 with ok-looking output", "Test: session mr-Test closed\n", 2, lanepoller.ResultFailed},
+		{"exit2 with ok-looking output", "{\"status\":\"ok\"}\n", 2, lanepoller.ResultFailed},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -188,7 +191,7 @@ func TestBadRequestIDIsIgnored(t *testing.T) {
 }
 
 func TestServerDownPollerStaysAliveAndRetries(t *testing.T) {
-	s, r := newStub(t), &runs{out: "Test: no session mr-Test (nothing running)\n"}
+	s, r := newStub(t), &runs{out: "{\"status\":\"nothing_running\"}\n"}
 	s.fail = 2
 	s.body = "down"
 	id := s.push("other", "")
@@ -231,7 +234,7 @@ func TestServerDownPollerStaysAliveAndRetries(t *testing.T) {
 // an error answer. None may reach a log line or an error text.
 func TestCanaryDoesNotSurface(t *testing.T) {
 	c := canary.New()
-	s, r := newStub(t), &runs{out: c.Value(3) + " (nothing running)\n"}
+	s, r := newStub(t), &runs{out: fmt.Sprintf("{\"status\":\"nothing_running\",\"note\":%q}\n", c.Value(3))}
 	s.push("other", c.Value(1))
 	s.push("Evil", c.Value(1))
 	var buf bytes.Buffer
@@ -315,7 +318,7 @@ func TestExecRunnerReturnsWhenChildHoldsStdout(t *testing.T) {
 
 func TestServerFieldsAreLoggedOnlyWhenShaped(t *testing.T) {
 	c := canary.New()
-	s, r := newStub(t), &runs{out: "Test: session mr-Test closed\n"}
+	s, r := newStub(t), &runs{out: "{\"status\":\"ok\"}\n"}
 	s.queue = []map[string]any{{"request_id": uuid.NewString(), "lane": "other",
 		"key_version": c.Value(1), "fingerprint": c.Value(2), "claim_token": "ct-1"}}
 	var buf bytes.Buffer
@@ -335,7 +338,7 @@ func TestServerShapedFieldsAreLogged(t *testing.T) {
 	if !rotation.ValidKeyID(ver) || !fingerprint.Valid(fp) {
 		t.Fatalf("fixture is not in the server's shape: %q %q", ver, fp)
 	}
-	s, r := newStub(t), &runs{out: "Test: no session mr-Test (nothing running)\n"}
+	s, r := newStub(t), &runs{out: "{\"status\":\"nothing_running\"}\n"}
 	s.queue = []map[string]any{{"request_id": uuid.NewString(), "lane": "other",
 		"key_version": ver, "fingerprint": fp, "claim_token": "ct-1"}}
 	var buf bytes.Buffer
@@ -353,7 +356,7 @@ func TestServerShapedFieldsAreLogged(t *testing.T) {
 // is refused by the allowlist.
 func TestLaneIsLoggedOnlyWhenShaped(t *testing.T) {
 	c := canary.New()
-	s, r := newStub(t), &runs{out: "(nothing running)\n"}
+	s, r := newStub(t), &runs{out: "{\"status\":\"nothing_running\"}\n"}
 	s.push("other", "")
 	s.queue[0]["lane"] = c.Value(3)
 	var buf bytes.Buffer
@@ -368,7 +371,7 @@ func TestLaneIsLoggedOnlyWhenShaped(t *testing.T) {
 // A request id that cannot go into the ack path is neither run nor acked.
 func TestBadRequestIDIsNotRunNorAcked(t *testing.T) {
 	for _, id := range []any{nil, "", "not-a-uuid", "../claim"} {
-		s, r := newStub(t), &runs{out: "(nothing running)\n"}
+		s, r := newStub(t), &runs{out: "{\"status\":\"nothing_running\"}\n"}
 		s.push("other", "")
 		if id == nil {
 			delete(s.queue[0], "request_id")
@@ -417,7 +420,7 @@ func TestMalformedRedirectLocationDoesNotLeakIntoErrors(t *testing.T) {
 			var buf bytes.Buffer
 			p, err := lanepoller.New(lanepoller.Config{
 				BaseURL: srv.URL, Token: c.Value(0), Script: "/abs/keep-lane-restart.sh", Allow: []string{"other"},
-				Run: (&runs{out: "(nothing running)\n"}).run,
+				Run: (&runs{out: "{\"status\":\"nothing_running\"}\n"}).run,
 				Log: slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})),
 			})
 			if err != nil {
@@ -437,7 +440,7 @@ func TestMalformedRedirectLocationDoesNotLeakIntoErrors(t *testing.T) {
 // The claim token goes back in the ack, and only there.
 func TestAckCarriesClaimTokenWithoutLeakingIt(t *testing.T) {
 	c := canary.New()
-	s, r := newStub(t), &runs{out: "(nothing running)\n"}
+	s, r := newStub(t), &runs{out: "{\"status\":\"nothing_running\"}\n"}
 	id := s.push("other", "")
 	s.queue[0]["claim_token"] = c.Value(4)
 	var buf bytes.Buffer
@@ -455,7 +458,7 @@ func TestAckCarriesClaimTokenWithoutLeakingIt(t *testing.T) {
 
 func TestClaimWithoutUsableTokenIsNotRunNorAcked(t *testing.T) {
 	for _, tok := range []any{nil, "", "has space", strings.Repeat("a", 513)} {
-		s, r := newStub(t), &runs{out: "(nothing running)\n"}
+		s, r := newStub(t), &runs{out: "{\"status\":\"nothing_running\"}\n"}
 		s.push("other", "")
 		if tok == nil {
 			delete(s.queue[0], "claim_token")
@@ -510,7 +513,7 @@ func TestSuppliedClientCannotForwardSecrets(t *testing.T) {
 			client := &http.Client{Timeout: time.Second}
 			p, err := lanepoller.New(lanepoller.Config{
 				BaseURL: srv.URL, Token: c.Value(0), Script: "/abs/keep-lane-restart.sh", Allow: []string{"other"},
-				HTTP: client, Run: (&runs{out: "(nothing running)\n"}).run,
+				HTTP: client, Run: (&runs{out: "{\"status\":\"nothing_running\"}\n"}).run,
 				Log: slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})),
 			})
 			if err != nil {
@@ -533,4 +536,73 @@ func TestSuppliedClientCannotForwardSecrets(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestExecRunnerStdoutCapped(t *testing.T) {
+	sh := filepath.Join(t.TempDir(), "flood.sh")
+	script := "#!/bin/sh\nawk 'BEGIN { for (i=0; i<2048; i++) printf \"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\\n\" }'\n"
+	if err := os.WriteFile(sh, []byte(script), 0o600); err != nil || os.Chmod(sh, 0o700) != nil { //nolint:gosec // test script must be executable
+		t.Fatal(err)
+	}
+	out, code, err := lanepoller.ExecRunner(context.Background(), sh, "other")
+	if err != nil || code != 0 {
+		t.Fatalf("out len=%d code=%d err=%v", len(out), code, err)
+	}
+	if len(out) > 64<<10 {
+		t.Fatalf("stdout not capped: len=%d, want <= %d", len(out), 64<<10)
+	}
+}
+
+func TestExecRunnerUsesKeepPollerPath(t *testing.T) {
+	t.Setenv("KEEP_POLLER_PATH", "/custom/bin:/usr/bin:/bin")
+	sh := filepath.Join(t.TempDir(), "path.sh")
+	if err := os.WriteFile(sh, []byte("#!/bin/sh\nprintf '%s' \"$PATH\"\n"), 0o600); err != nil || os.Chmod(sh, 0o700) != nil { //nolint:gosec // test script must be executable
+		t.Fatal(err)
+	}
+	out, code, err := lanepoller.ExecRunner(context.Background(), sh, "other")
+	if err != nil || code != 0 || out != "/custom/bin:/usr/bin:/bin" {
+		t.Fatalf("got out=%q code=%d err=%v", out, code, err)
+	}
+}
+
+func TestExecRunnerCancelKillsProcessGroup(t *testing.T) {
+	dir := t.TempDir()
+	pidFile := filepath.Join(dir, "child.pid")
+	sh := filepath.Join(dir, "hang.sh")
+	script := "#!/bin/sh\nsleep 30 &\necho $! > " + pidFile + "\nwait\n"
+	if err := os.WriteFile(sh, []byte(script), 0o600); err != nil || os.Chmod(sh, 0o700) != nil { //nolint:gosec // test script must be executable
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			if b, err := os.ReadFile(pidFile); err == nil && len(bytes.TrimSpace(b)) > 0 { //nolint:gosec // test-owned pidfile
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		cancel()
+	}()
+	_, _, err := lanepoller.ExecRunner(ctx, sh, "other")
+	if err == nil {
+		t.Fatal("canceled ExecRunner returned nil error")
+	}
+	b, readErr := os.ReadFile(pidFile) //nolint:gosec // test-owned pidfile
+	if readErr != nil {
+		t.Fatalf("child pidfile missing: %v", readErr)
+	}
+	pid, convErr := strconv.Atoi(strings.TrimSpace(string(b)))
+	if convErr != nil || pid <= 0 {
+		t.Fatalf("bad child pid %q: %v", string(b), convErr)
+	}
+	// Poll briefly for kernel reaping after SIGKILL to the process group.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if killErr := syscall.Kill(pid, 0); errors.Is(killErr, syscall.ESRCH) {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("child pid %d survived process group kill", pid)
 }

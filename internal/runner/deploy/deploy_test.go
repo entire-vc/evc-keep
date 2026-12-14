@@ -214,3 +214,156 @@ func TestApplyOutsideContractNeverLeavesApply(t *testing.T) {
 		t.Fatalf("result: %+v", r)
 	}
 }
+
+func TestApplyYAMLScalarRequiresAllowWriteAndPreservesFormat(t *testing.T) {
+	cases := []struct {
+		name      string
+		file      string
+		field     string
+		existing  func(oldVal, otherVal string) string
+		checkFile func(t *testing.T, written []byte, newVal, oldVal, otherVal string)
+	}{
+		{
+			name:  "yaml-comments",
+			file:  "config.yaml",
+			field: "service.API_KEY",
+			existing: func(oldVal, otherVal string) string {
+				return "# service config\nservice:\n  OTHER_KEY: \"" + otherVal + "\"\n  API_KEY: \"" + oldVal + "\" # rotated\n"
+			},
+			checkFile: func(t *testing.T, written []byte, newVal, oldVal, otherVal string) {
+				t.Helper()
+				s := string(written)
+				for _, want := range []string{"# service config", "# rotated", otherVal, newVal} {
+					if !strings.Contains(s, want) {
+						t.Fatalf("YAML output missing %q", want)
+					}
+				}
+				if strings.Contains(s, oldVal) {
+					t.Fatal("YAML output still contains old value")
+				}
+			},
+		},
+		{
+			name:  "json-selector",
+			file:  "feeder-agents.json",
+			field: "agents[name=Alpha].mesh_agent_key",
+			existing: func(oldVal, otherVal string) string {
+				return "{\n  \"agents\": [\n    {\"name\":\"Other\",\"mesh_agent_key\":\"" + otherVal + "\"},\n    {\"name\":\"Alpha\",\"mesh_agent_key\":\"" + oldVal + "\"}\n  ]\n}\n"
+			},
+			checkFile: func(t *testing.T, written []byte, newVal, oldVal, otherVal string) {
+				t.Helper()
+				if !json.Valid(written) {
+					t.Fatal("written JSON carrier is not valid JSON")
+				}
+				otherObj := `{"name":"Other","mesh_agent_key":"` + otherVal + `"}`
+				if !bytes.Contains(written, []byte(otherObj)) {
+					t.Fatal("neighbour agent was altered")
+				}
+				if !strings.Contains(string(written), newVal) || strings.Contains(string(written), oldVal) {
+					t.Fatal("selected JSON scalar was not updated")
+				}
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name+"/allow_write_true", func(t *testing.T) {
+			cNew, cOld, cOther := canary.New(), canary.New(), canary.New()
+			e := newEnv(t, health.Outcome{Status: runnerproto.HealthOK, Kind: runnerproto.HealthKindUnitActive})
+			path := filepath.Join(e.dir, tc.file)
+			body := tc.existing(cOld.Value(1), cOther.Value(1))
+			if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			e.policy.Targets = []runnerproto.TargetRule{{
+				Kind:         runnerproto.TargetYAMLScalar,
+				PathPrefixes: []string{e.dir},
+				Fields:       []string{tc.field},
+				AllowWrite:   true,
+				Units:        []string{unitName},
+			}}
+			e.job.Target.Kind = runnerproto.TargetYAMLScalar
+			e.job.Target.Path = path
+			e.job.Target.Field = tc.field
+
+			r := apply(e, cNew.Value(1))
+			if !r.OK || r.ErrorClass != "" || r.Fingerprint == "" || e.calls != 1 {
+				t.Fatalf("result = %+v calls=%d", r, e.calls)
+			}
+			wantFP, err := fingerprint.Compute(e.deps.Key, secret.New([]byte(cNew.Value(1))))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if r.Fingerprint != wantFP {
+				t.Fatalf("fingerprint = %q, want %q", r.Fingerprint, wantFP)
+			}
+			encoded, err := json.Marshal(r)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, c := range []canary.Canary{cNew, cOld, cOther} {
+				if c.In(string(encoded)) || c.In(e.logbuf.String()) {
+					t.Fatal("canary leaked into result or log")
+				}
+			}
+			written, err := os.ReadFile(path) //nolint:gosec // G304: test-owned temporary fixture
+			if err != nil {
+				t.Fatal(err)
+			}
+			tc.checkFile(t, written, cNew.Value(1), cOld.Value(1), cOther.Value(1))
+		})
+
+		for _, denyCase := range []struct {
+			label   string
+			adopt   bool
+			targets bool
+		}{
+			{"without_allow_write", false, true},
+			{"adoption_targets_only", true, false},
+			{"read_rule_plus_adoption", true, true},
+		} {
+			t.Run(tc.name+"/"+denyCase.label, func(t *testing.T) {
+				cNew, cOld, cOther := canary.New(), canary.New(), canary.New()
+				e := newEnv(t, health.Outcome{Status: runnerproto.HealthOK, Kind: runnerproto.HealthKindUnitActive})
+				path := filepath.Join(e.dir, tc.file)
+				body := tc.existing(cOld.Value(1), cOther.Value(1))
+				if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				e.policy.Targets = nil
+				if denyCase.targets {
+					e.policy.Targets = []runnerproto.TargetRule{{
+						Kind:         runnerproto.TargetYAMLScalar,
+						PathPrefixes: []string{e.dir},
+						Fields:       []string{tc.field},
+						Units:        []string{unitName},
+					}}
+				}
+				if denyCase.adopt {
+					e.policy.AdoptionTargets = []runnerproto.AdoptionTarget{{Path: path, Field: tc.field}}
+				}
+				e.job.Target.Kind = runnerproto.TargetYAMLScalar
+				e.job.Target.Path = path
+				e.job.Target.Field = tc.field
+
+				r := apply(e, cNew.Value(1))
+				if r.OK || r.ErrorClass != runnerproto.ErrClassPolicyDenied || e.calls != 0 {
+					t.Fatalf("result = %+v calls=%d, want policy_denied", r, e.calls)
+				}
+				encoded, err := json.Marshal(r)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, c := range []canary.Canary{cNew, cOld, cOther} {
+					if c.In(string(encoded)) || c.In(e.logbuf.String()) {
+						t.Fatal("canary leaked into denied result or log")
+					}
+				}
+				got, err := os.ReadFile(path) //nolint:gosec // G304: test-owned temporary fixture
+				if err != nil || string(got) != body {
+					t.Fatal("denied yaml-scalar deploy modified file")
+				}
+			})
+		}
+	}
+}

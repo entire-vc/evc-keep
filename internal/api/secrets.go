@@ -61,12 +61,17 @@ func (s *secretRoutes) handleListSecrets(w http.ResponseWriter, r *http.Request)
 	}
 	tc := contextFromRequest(r, p)
 
+	scoped, err := catalog.ScopeContains(r.Context(), s.ir, p.OrgID, p.Scope, scope)
+	if err != nil {
+		writeAppError(w, err, requestID)
+		return
+	}
 	perms, err := catalog.PermissionsAt(r.Context(), s.ir, tc, scope)
 	if err != nil {
 		writeAppError(w, err, requestID)
 		return
 	}
-	if !perms[identity.PermReadMetadata] {
+	if !scoped || !perms[identity.PermReadMetadata] {
 		writeJSON(w, http.StatusOK, []Secret{})
 		return
 	}
@@ -142,12 +147,17 @@ func (s *secretRoutes) handleCreateSecret(w http.ResponseWriter, r *http.Request
 	scope := tenancy.Scope{Level: level, ID: scopeID}
 	tc := contextFromRequest(r, p)
 
+	scoped, err := catalog.ScopeContains(r.Context(), s.ir, p.OrgID, p.Scope, scope)
+	if err != nil {
+		writeAppError(w, err, requestID)
+		return
+	}
 	perms, err := catalog.PermissionsAt(r.Context(), s.ir, tc, scope)
 	if err != nil {
 		writeAppError(w, err, requestID)
 		return
 	}
-	if !perms[identity.PermCreateRef] {
+	if !scoped || !perms[identity.PermCreateRef] {
 		// Never 403 for a scope the caller cannot write to — same rule
 		// identity.RequireOrgMatch documents for a mismatched org_id: the
 		// response must not tell a caller whether the scope exists and they
@@ -160,6 +170,7 @@ func (s *secretRoutes) handleCreateSecret(w http.ResponseWriter, r *http.Request
 	created, err := s.cat.CreateRef(r.Context(), catalog.CreateRefInput{
 		Org: p.OrgID, Scope: scope, Name: req.Name, Class: req.Class, Type: req.Type,
 		ProviderRef: req.ProviderRef, Description: req.Description,
+		ExpiresAt: req.ExpiresAt, RotateEvery: req.RotateEvery,
 	})
 	if err != nil {
 		writeAppError(w, err, requestID)
@@ -192,7 +203,12 @@ func (s *secretRoutes) handleSecretMeta(w http.ResponseWriter, r *http.Request) 
 	}
 	tc := contextFromRequest(r, p)
 
-	found, err := s.cat.Meta(r.Context(), p.OrgID, id, reachableScopes(tc))
+	found, err := s.cat.MetaInOrg(r.Context(), p.OrgID, id)
+	if err != nil {
+		writeAppError(w, err, requestID)
+		return
+	}
+	scoped, err := catalog.ScopeContains(r.Context(), s.ir, p.OrgID, p.Scope, found.Scope)
 	if err != nil {
 		writeAppError(w, err, requestID)
 		return
@@ -202,7 +218,7 @@ func (s *secretRoutes) handleSecretMeta(w http.ResponseWriter, r *http.Request) 
 		writeAppError(w, err, requestID)
 		return
 	}
-	if !perms[identity.PermReadMetadata] {
+	if !scoped || !perms[identity.PermReadMetadata] {
 		writeAppError(w, catalog.NotFoundByID(id), requestID)
 		return
 	}
@@ -227,7 +243,12 @@ func (s *secretRoutes) handleListVersions(w http.ResponseWriter, r *http.Request
 	}
 	tc := contextFromRequest(r, p)
 
-	found, err := s.cat.Meta(r.Context(), p.OrgID, id, reachableScopes(tc))
+	found, err := s.cat.MetaInOrg(r.Context(), p.OrgID, id)
+	if err != nil {
+		writeAppError(w, err, requestID)
+		return
+	}
+	scoped, err := catalog.ScopeContains(r.Context(), s.ir, p.OrgID, p.Scope, found.Scope)
 	if err != nil {
 		writeAppError(w, err, requestID)
 		return
@@ -237,7 +258,7 @@ func (s *secretRoutes) handleListVersions(w http.ResponseWriter, r *http.Request
 		writeAppError(w, err, requestID)
 		return
 	}
-	if !perms[identity.PermReadMetadata] {
+	if !scoped || !perms[identity.PermReadMetadata] {
 		writeAppError(w, catalog.NotFoundByID(id), requestID)
 		return
 	}

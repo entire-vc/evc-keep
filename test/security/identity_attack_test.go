@@ -1145,6 +1145,8 @@ func TestIdentity_AgentNeverExceedsSponsor(t *testing.T) {
 			"service kind":                {Kind: identity.KindService, ID: A.service, OrgID: A.org},
 			"service kind with a sponsor": {Kind: identity.KindService, ID: A.service, OrgID: A.org, SponsorUserID: &sponsorA},
 			"user kind with a sponsor":    {Kind: identity.KindUser, ID: A.user, OrgID: A.org, SponsorUserID: &sponsorA},
+			// A genuine agent ID keeps the profile lookup from masking the kind guard.
+			"service kind with agent id":  {Kind: identity.KindService, ID: pa.ID, OrgID: A.org, SponsorUserID: &sponsorA},
 			"agent without sponsor":       {Kind: identity.KindAgent, ID: A.agent, OrgID: A.org},
 			"A agent, sponsor from B":     {Kind: identity.KindAgent, ID: pa.ID, OrgID: A.org, SponsorUserID: &sponsorB},
 			"B agent claimed under org A": {Kind: identity.KindAgent, ID: B.agent, OrgID: A.org, SponsorUserID: &sponsorA},
@@ -1157,6 +1159,17 @@ func TestIdentity_AgentNeverExceedsSponsor(t *testing.T) {
 		mustBeEmpty := map[string]bool{
 			"user token as agent": true, "service kind": true, "service kind with a sponsor": true,
 			"user kind with a sponsor": true, "agent without sponsor": true, "A agent, sponsor from B": true,
+			"service kind with agent id": true,
+		}
+		// Change only Kind on a genuine, authorized agent. Its ID, org and
+		// sponsor must still resolve, so an unrelated profile lookup failure
+		// cannot hide a missing kind check.
+		for _, kind := range []identity.Kind{identity.KindUser, identity.KindService, identity.Kind("unknown")} {
+			p := pa
+			p.Kind = kind
+			name := fmt.Sprintf("agent identity with %s kind", kind)
+			forged[name] = p
+			mustBeEmpty[name] = true
 		}
 		for name, p := range forged {
 			func() {
